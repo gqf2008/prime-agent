@@ -22,6 +22,9 @@ pub const INBOX_CLASS_HEARTBEAT: &str = "heartbeat";
 /// (a significant kind, which also announces an arrival, or a coalesced
 /// informational batch, which waits for a read).
 pub const INBOX_CLASS_MCP_NOTICE: &str = "mcp-notice";
+/// The cell-done class label: one auto-backgrounded cell's completion
+/// (the `[cell-done ...]` row) routed into the inbox.
+pub const INBOX_CLASS_CELL_DONE: &str = "cell-done";
 
 /// The `customType` of the inbox notice rows (`arrival` and `reminder`).
 pub const INBOX_NOTICE_CUSTOM_TYPE: &str = "inbox_notice";
