@@ -83,7 +83,8 @@ impl AgentSessionEngine {
             pa_core::session_engine::bash_notices::KernelNotice::background_cell_completion(
                 outcome,
             ),
-        );    }
+        );
+    }
 
     /// The `bash.completed`/`bash.consumed`/`factory.progress` kernel host
     /// handlers. Registered only when both seams are wired — no worker queue

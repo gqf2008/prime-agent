@@ -19,11 +19,11 @@ use crate::kernel::shared::{host_handler, HostRequestHandlers};
 
 use super::bash_notices::KernelNotice;
 use super::mcp_notices::MCP_NOTIFICATION_CUSTOM_TYPE;
-use super::messages::{ASYNC_BASH_COMPLETION_CUSTOM_TYPE, FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE};
 use super::messages::{
     ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE, ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
     FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE,
-};use pa_types::ai::UserContent;
+};
+use pa_types::ai::UserContent;
 use pa_types::session::CustomMessage;
 
 /// The kernel host request that drains and returns the waiting messages
@@ -40,10 +40,10 @@ pub const INBOX_PERSISTENCE_ERROR_CLAUSE: &str =
     "(inbox persistence failed; messages are memory-only)";
 
 use pa_types::inbox_notice::{
-    INBOX_CLASS_BASH_DONE, INBOX_CLASS_CHILD_EXITED, INBOX_CLASS_CHILD_FAILED,
-    INBOX_CLASS_FACTORY_PROGRESS, INBOX_CLASS_HEARTBEAT, INBOX_CLASS_MCP_NOTICE,
     INBOX_CLASS_BASH_DONE, INBOX_CLASS_CELL_DONE, INBOX_CLASS_CHILD_EXITED,
-    INBOX_CLASS_CHILD_FAILED, INBOX_CLASS_FACTORY_PROGRESS, INBOX_CLASS_HEARTBEAT,};
+    INBOX_CLASS_CHILD_FAILED, INBOX_CLASS_FACTORY_PROGRESS, INBOX_CLASS_HEARTBEAT,
+    INBOX_CLASS_MCP_NOTICE,
+};
 
 /// The coalescing batch state the daemon's notice sink owns: the
 /// arrivals the currently queued short-notice row covers (reset when the
@@ -142,7 +142,8 @@ pub fn inbox_class_for_custom_type(custom_type: &str) -> Option<&'static str> {
         ASYNC_BASH_COMPLETION_CUSTOM_TYPE => Some(INBOX_CLASS_BASH_DONE),
         FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE => Some(INBOX_CLASS_FACTORY_PROGRESS),
         MCP_NOTIFICATION_CUSTOM_TYPE => Some(INBOX_CLASS_MCP_NOTICE),
-        ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE => Some(INBOX_CLASS_CELL_DONE),        _ => None,
+        ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE => Some(INBOX_CLASS_CELL_DONE),
+        _ => None,
     }
 }
 
@@ -179,7 +180,8 @@ pub fn inbox_notice_fields(notice: &KernelNotice) -> Option<InboxNotice> {
             .and_then(|entries| entries.first())
             .and_then(|entry| entry.get("server"))
             .and_then(Value::as_str),
-        INBOX_CLASS_CELL_DONE => meta.get("cellId").and_then(Value::as_str),        _ => None,
+        INBOX_CLASS_CELL_DONE => meta.get("cellId").and_then(Value::as_str),
+        _ => None,
     };
     Some(InboxNotice {
         class,

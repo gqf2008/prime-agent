@@ -1551,7 +1551,7 @@ impl SessionEngine for AgentSessionEngine {
                 ),
                 display: true,
                 details: None,
-                timestamp: now_millis(),
+                timestamp: 0,
                 rest: pa_types::JsonMap::default(),
             };
             if !emit(EngineEvent::CustomMessage(
@@ -1566,7 +1566,8 @@ impl SessionEngine for AgentSessionEngine {
         if let Some(parsed) = &injected {
             if !emit(EngineEvent::CustomMessage(
                 crate::session_commands::custom_message_value(parsed),
-            )) {                return;
+            )) {
+                return;
             }
         }
         let turn_prompt = match injected {
