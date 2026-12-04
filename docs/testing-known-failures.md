@@ -148,3 +148,44 @@ Two checks are enough for the runtime suite:
 For the Rust suite, the sorted-diff comparison above is the equivalent check. The Linux CI
 jobs are the authority: if a test in the lists here passes there and fails here, the
 difference is the platform, not the code.
+
+## Re-baseline 2026-12-04: the merged tree against `origin/main`
+
+The 42-name list above predates two upstream merges. Re-measured on
+`wip/block-images-strip` (`e803ef3e5`, upstream `32f83edb1` merged) against a scratch
+worktree of `origin/main` `3b8f40e6c`, sorted failure names diffed per crate:
+
+| Crate | Branch | `origin/main` | Verdict |
+| --- | --- | --- | --- |
+| `pa-types`, `pa-telemetry`, `pa-agent`, `pa-ai`, `pa-models`, `pa-factory` | green | green | — |
+| `pa-tui` (lib) | 8 failed | the same 8 names | platform |
+| `pa-core` (lib) | 45 failed | 46 failed: the same 45 plus `the_withdrawal_journals_before_the_store_remove` | platform; the merge rewrote that section, so the CRLF test passes on the branch |
+| `pa-daemon` (lib) | 44 failed | 43 failed | 43 shared; the branch-only one is `live_auth::an_explicit_key_without_a_provider_binds_after_the_startup_scope`, a scoped-models-era test that upstream deleted in #4316 (not yet merged here), meeting the newer #4157 key-binding rule; the next merge removes it |
+| `pa-cli` (lib) | green (288) | — | — |
+| `pa-perf` | 1 failed | same test, byte-identical source | platform (below) |
+
+### Three traps on this machine, outside any branch
+
+1. **Port 9 is listening.** Windows "Simple TCP/IP Services" (`simptcp`, `TCPSVCS.EXE`) runs here and accepts on `127.0.0.1:9`, then never answers. Upstream tests use that address as a dead endpoint that refuses at once; on this box they wait until a timeout instead. `print_runtime_e2e` hangs on the branch for this reason (on `main` the same test fails earlier with a stack overflow), and any manual repro with `127.0.0.1:9` as a model `baseUrl` hangs the same way. Check with `netstat -ano | findstr :9` before blaming a change.
+2. **The daemon-attached e2e targets are Linux-shaped.** They pass a filesystem path as `--daemon-socket` (a Unix domain socket), which a Windows named-pipe daemon never serves, so every test in the target waits forever: `acp_mode_e2e` (the first test, serially) and `windows_runtime_triage_e2e` hang identically on `main`. Most other `pa-cli` e2e targets are `cfg`-gated to 0 tests on Windows. The print path also overflows the 1 MiB main-thread stack here: a `prime-agent -p` run dies with `thread 'main' has overflowed its stack`, and the `eval_composition_e2e` children exit `0xC00000FD` (`STATUS_STACK_OVERFLOW`). Those two, plus `print_inline_subagents_e2e`, `rpc_mode_e2e`, `packaged_layout_e2e`, `package_resources_e2e` and `release_workflow`, fail on `main` with the same test names (the last four were compared by name only; their cause was not diagnosed).
+3. **`pa-perf`'s `the_same_seed_rebuilds_the_identical_tree` normalizes the ledger file name with a forward-slash prefix** (`agent/rlm-ledger/`), and `relative_files` yields backslashes on Windows, so the two roots compare their real hashes. The source is byte-identical on `main`.
+
+The runtime suite matches its table above by name (`test_bash` import, `test_harness` 2 failures + 1 error, `test_mcp` 2 errors, `test_repl` hangs). One module is new since that table: `test_factory` (376 tests) errors twice on Windows, in `FactoryKernelRestartTest::test_a_python_call_lost_with_the_kernel_fails_through_its_policy` and `FactoryRound1PinsTest::test_the_real_kernel_arms_persisted_runs_at_boot`, with `PermissionError: [WinError 32]` on the temp dir while a real kernel still holds it.
+
+### How to run the suites on this machine without losing a day
+
+Do not pipe a capped `cargo test` through `grep`/`head`. When the cap kills `cargo`, the test binary and the daemon it spawned keep running and hold the pipe's write end, so the reader never sees EOF: a "hang" of hours is the pipeline, not the test. Redirect each command to a file, cap each target, and read the file afterwards:
+
+```powershell
+cargo test -p pa-cli --tests --no-run        # build once
+foreach ($t in $targets) {                   # then cap per target
+    cargo test -p pa-cli --test $t *> "$log/$t.log"   # with a timeout wrapper
+}
+```
+
+A killed target leaves `prime-agent.exe` orphans under `target\debug` that hold `prime-agent.exe` itself (the next build fails with "failed to remove file ... os error 5"). List them by executable path and stop only those; an installed build under `~\.local\prime-agent` is a different path and a live service. Run the runtime suite with an interpreter that has the dependencies and the discover form, because the stdlib `test` package shadows the directory:
+
+```powershell
+$env:PYTHONPATH = "src"
+~\.prime\agent\kernel-venv\Scripts\python.exe -m unittest discover -s test -p test_mcp.py
+```
