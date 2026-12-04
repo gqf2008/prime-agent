@@ -17,7 +17,7 @@ use crate::kernel::shared::HostRequestHandlers;
 use crate::session::manager::SessionManager;
 use crate::skills::{get_python_skill_runtime_info, Skill};
 use crate::tools::ipython::{
-    IpythonKernelProvisioner, IpythonToolOptions, KernelAttachment, KernelErrorInfo,
+    CellStop, IpythonKernelProvisioner, IpythonToolOptions, KernelAttachment, KernelErrorInfo,
     KernelExecuteOptions, KernelExecutor,
 };
 
@@ -267,6 +267,7 @@ pub fn kernel_provisioner(
     on_bootstrap_result: Option<crate::kernel::provisioner::KernelBootstrapResultHandler>,
     ready_gate: Option<crate::kernel::provisioner::KernelReadyGate>,
     daemonless: bool,
+    refine_child: bool,
 ) -> Arc<KernelProvisioner> {
     let mut env = HashMap::with_capacity(4);
     env.insert(
@@ -296,6 +297,11 @@ pub fn kernel_provisioner(
         if let Some(value) = value {
             env.insert(key.to_string(), value.to_string_lossy().to_string());
         }
+    }
+    // A refinement child proposes harness edits in its final message and
+    // its parent commits them: the kernel's harness writes refuse.
+    if refine_child {
+        env.insert("RLM_HARNESS_READ_ONLY".to_string(), "1".to_string());
     }
     env.extend(websearch_env);
     Arc::new(KernelProvisioner::new(
@@ -391,6 +397,24 @@ impl IpythonKernelProvisioner for KernelProvisioner {
     fn kill(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let this = self.clone();
         Box::pin(async move { this.kill_and_wait().await })
+    }
+
+    fn stop_cell(&self, cell_id: &str) -> Pin<Box<dyn Future<Output = CellStop> + Send>> {
+        let manager = self.manager();
+        let cell_id = cell_id.to_string();
+        Box::pin(async move {
+            let Some(manager) = manager else {
+                return CellStop::NotRunning;
+            };
+            if !manager.stop_detached_execution(&cell_id).await {
+                return CellStop::NotRunning;
+            }
+            if manager.retired_for_ignored_interrupt() {
+                CellStop::KernelRetired
+            } else {
+                CellStop::Stopped
+            }
+        })
     }
 
     fn take_kernel_restart_note(&self) -> bool {

@@ -249,7 +249,7 @@ fn take_last_user_text(messages: &mut Vec<Message>) -> Option<String> {
                     .iter()
                     .filter_map(|part| match part {
                         UserPart::Text(text) => Some(text.text.clone()),
-                        UserPart::Image(_) => None,
+                        UserPart::Image(_) | UserPart::Video(_) => None,
                     })
                     .collect();
                 (!text.is_empty()).then_some(text)

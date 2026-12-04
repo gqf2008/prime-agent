@@ -25,7 +25,7 @@ use crate::kernel::shared::{host_handler, HostRequestHandlers};
 
 /// The custom row type one notification frame lands as
 /// (`customType` on the wire; the TUI's generic panel renders it).
-pub const MCP_NOTIFICATION_CUSTOM_TYPE: &str = "mcp_notification";
+pub use pa_types::inbox_notice::MCP_NOTIFICATION_CUSTOM_TYPE;
 /// The input queue's preview label for the woken row.
 const PREVIEW_LABEL: &str = "mcp";
 

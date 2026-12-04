@@ -92,6 +92,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "get_connection_state",
     "get_messages",
     "get_rlm_children",
+    "get_semantic_edges",
     "get_session_stats",
     "get_context_tree",
     "get_commands",
@@ -115,7 +116,6 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "heartbeat_update",
     "set_model",
     "cycle_model",
-    "set_scoped_models",
     "set_thinking_level",
     "cycle_thinking_level",
     "set_service_tier",
@@ -129,6 +129,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "abort_compaction",
     "abort_branch_summary",
     "abort_retry",
+    "retire_continuations",
     "reload",
     "new_session",
     "switch_session",
@@ -717,6 +718,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::GetRlmChildren {
             active_session_id, ..
         }
+        | DaemonCommand::GetSemanticEdges {
+            active_session_id, ..
+        }
         | DaemonCommand::GetSessionStats {
             active_session_id, ..
         }
@@ -786,9 +790,6 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::CycleModel {
             active_session_id, ..
         }
-        | DaemonCommand::SetScopedModels {
-            active_session_id, ..
-        }
         | DaemonCommand::SetThinkingLevel {
             active_session_id, ..
         }
@@ -826,6 +827,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
             active_session_id, ..
         }
         | DaemonCommand::AbortRetry {
+            active_session_id, ..
+        }
+        | DaemonCommand::RetireContinuations {
             active_session_id, ..
         }
         | DaemonCommand::ExecuteBashAndWait {
@@ -1007,6 +1011,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::GetMessages { .. } => "get_messages",
         DaemonCommand::GetSessionMessages { .. } => "get_session_messages",
         DaemonCommand::GetRlmChildren { .. } => "get_rlm_children",
+        DaemonCommand::GetSemanticEdges { .. } => "get_semantic_edges",
         DaemonCommand::GetSessionStats { .. } => "get_session_stats",
         DaemonCommand::GetContextTree { .. } => "get_context_tree",
         DaemonCommand::GetCommands { .. } => "get_commands",
@@ -1033,7 +1038,6 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::HeartbeatUpdate { .. } => "heartbeat_update",
         DaemonCommand::SetModel { .. } => "set_model",
         DaemonCommand::CycleModel { .. } => "cycle_model",
-        DaemonCommand::SetScopedModels { .. } => "set_scoped_models",
         DaemonCommand::SetThinkingLevel { .. } => "set_thinking_level",
         DaemonCommand::SetServiceTier { .. } => "set_service_tier",
         DaemonCommand::CycleThinkingLevel { .. } => "cycle_thinking_level",
@@ -1047,6 +1051,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::AbortCompaction { .. } => "abort_compaction",
         DaemonCommand::AbortBranchSummary { .. } => "abort_branch_summary",
         DaemonCommand::AbortRetry { .. } => "abort_retry",
+        DaemonCommand::RetireContinuations { .. } => "retire_continuations",
         DaemonCommand::ExecuteBashAndWait { .. } => "execute_bash_and_wait",
         DaemonCommand::Reload { .. } => "reload",
         DaemonCommand::NewSession { .. } => "new_session",

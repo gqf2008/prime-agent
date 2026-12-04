@@ -18,11 +18,6 @@ use serde_json::{json, Value};
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
 
 use super::bash_notices::KernelNotice;
-use super::mcp_notices::MCP_NOTIFICATION_CUSTOM_TYPE;
-use super::messages::{
-    ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE, ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
-    FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE,
-};
 use pa_types::ai::UserContent;
 use pa_types::session::CustomMessage;
 
@@ -40,9 +35,9 @@ pub const INBOX_PERSISTENCE_ERROR_CLAUSE: &str =
     "(inbox persistence failed; messages are memory-only)";
 
 use pa_types::inbox_notice::{
-    INBOX_CLASS_BASH_DONE, INBOX_CLASS_CELL_DONE, INBOX_CLASS_CHILD_EXITED,
-    INBOX_CLASS_CHILD_FAILED, INBOX_CLASS_FACTORY_PROGRESS, INBOX_CLASS_HEARTBEAT,
-    INBOX_CLASS_MCP_NOTICE,
+    inbox_class_for_custom_type, INBOX_CLASS_BASH_DONE, INBOX_CLASS_CELL_DONE,
+    INBOX_CLASS_CHILD_EXITED, INBOX_CLASS_CHILD_FAILED, INBOX_CLASS_FACTORY_PROGRESS,
+    INBOX_CLASS_HEARTBEAT, INBOX_CLASS_MCP_NOTICE,
 };
 
 /// The coalescing batch state the daemon's notice sink owns: the
@@ -135,18 +130,6 @@ impl InboxReadFilter {
     }
 }
 
-/// Which inbox class a kernel notice's custom type routes to, if any.
-#[must_use]
-pub fn inbox_class_for_custom_type(custom_type: &str) -> Option<&'static str> {
-    match custom_type {
-        ASYNC_BASH_COMPLETION_CUSTOM_TYPE => Some(INBOX_CLASS_BASH_DONE),
-        FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE => Some(INBOX_CLASS_FACTORY_PROGRESS),
-        MCP_NOTIFICATION_CUSTOM_TYPE => Some(INBOX_CLASS_MCP_NOTICE),
-        ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE => Some(INBOX_CLASS_CELL_DONE),
-        _ => None,
-    }
-}
-
 /// The inbox fields of one `bash.completed` or `factory.progress` notice.
 #[must_use]
 pub fn inbox_notice_fields(notice: &KernelNotice) -> Option<InboxNotice> {
@@ -199,11 +182,11 @@ pub fn inbox_notice_fields(notice: &KernelNotice) -> Option<InboxNotice> {
 /// carries no text content.
 #[must_use]
 pub fn child_status_notice_fields(custom: &Value) -> Option<InboxNotice> {
-    let class = match custom.get("customType").and_then(Value::as_str)? {
-        super::rlm_notices::RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE => INBOX_CLASS_CHILD_EXITED,
-        super::rlm_notices::RLM_CHILD_FAILURE_CUSTOM_TYPE => INBOX_CLASS_CHILD_FAILED,
-        _ => return None,
-    };
+    let class = custom
+        .get("customType")
+        .and_then(Value::as_str)
+        .and_then(inbox_class_for_custom_type)
+        .filter(|class| matches!(*class, INBOX_CLASS_CHILD_EXITED | INBOX_CLASS_CHILD_FAILED))?;
     let text = match custom.get("content") {
         Some(Value::String(text)) => text.clone(),
         _ => return None,
@@ -980,6 +963,7 @@ pub fn register_inbox_host_handlers(inbox: &Arc<SessionInbox>, handlers: &mut Ho
 
 #[cfg(test)]
 mod tests {
+    use super::super::mcp_notices::MCP_NOTIFICATION_CUSTOM_TYPE;
     use super::*;
     use crate::kernel::shared::HostRequestPayload;
     use pa_types::inbox_notice::{

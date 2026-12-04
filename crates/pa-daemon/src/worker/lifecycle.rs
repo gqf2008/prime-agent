@@ -367,6 +367,7 @@ impl Worker {
                 // A TS replacement runtime has no semantic spawn.
                 semantic_spawn: None,
                 factory_child: false,
+                refine_child: false,
                 factory_contract: None,
             }) {
             Ok(()) => self.reseed_rlm_children().await,
@@ -541,22 +542,7 @@ impl Worker {
                         // The state change is durable before the announcement: the mint runs
                         // outside a turn, so the store write rides here, not the emit closure.
                         if let Some(goal) = continuation.goal_update {
-                            {
-                                let mut core = self.core.lock().unwrap();
-                                if let Some(store) = core.store.as_mut() {
-                                    let _ = store.persist_entry(
-                                        "custom",
-                                        json!({
-                                            "customType": pa_core::goals::GOAL_STATE_CUSTOM_TYPE,
-                                            "data": goal,
-                                        }),
-                                    );
-                                }
-                            }
-                            self.emit_worker_event(json!({
-                                "type": "goal_update",
-                                "goal": goal,
-                            }));
+                            super::persist_and_emit_goal_update(&self.core, &self.events, &goal);
                         }
                         {
                             let mut core = self.core.lock().unwrap();
@@ -602,9 +588,8 @@ impl Worker {
                 // interleaving before it.
                 let engine = std::sync::Arc::clone(&self.engine);
                 // The round is the refinement child's spawn — fire-and-wake;
-                // the child's proposal applies on its reply's arrival (the
-                // reply's wake emits the outcome rows and the
-                // `refine_complete` event).
+                // the child's proposal applies when it settles (the apply
+                // emits the outcome rows and the `refine_complete` event).
                 let spawned = if goal_continue_scheduled {
                     Ok(())
                 } else {
@@ -651,10 +636,12 @@ impl Worker {
         }
     }
 
-    /// The idle predicate: no turn running, and no queued input left to
-    /// run (or input paused).
+    /// The idle predicate: no turn running, no owed refinement outcome
+    /// pending emission (unless shutdown is requested), and no queued input
+    /// left to run (or input paused).
     fn is_idle(&self, core: &SessionCore) -> bool {
         !core.busy
+            && (!self.engine.refine_outcome_owed() || core.shutdown_requested)
             && (core.steering.is_empty() && core.follow_up.is_empty() || self.input_pauses.paused())
     }
 
@@ -688,12 +675,20 @@ impl Worker {
             if !children.any_running().await {
                 // A settle funnel queues its terminal-notice follow-up BEFORE it
                 // marks the run settled, so one more idle wait drains the owed
-                // notices before the barrier answers.
+                // notices (and any parked refinement outcomes) before the
+                // barrier answers.
                 self.wait_until_idle().await;
                 // A notice can start new child work during that drain (a settle
                 // hook spawning a descendant): re-read before answering, so the
-                // barrier holds for the new work too.
-                if !children.any_running().await {
+                // barrier holds for the new work too. The same verdict reads
+                // the owed debt: a refinement child parks its outcome BEFORE
+                // the settle funnel marks it settled, so this read order
+                // (settled, then owed) cannot miss a park whose settle this
+                // verdict observed.
+                if !children.any_running().await
+                    && (!self.engine.refine_outcome_owed()
+                        || self.core.lock().unwrap().shutdown_requested)
+                {
                     return;
                 }
                 continue;

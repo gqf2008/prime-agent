@@ -222,6 +222,18 @@ impl ModelRegistry {
 
     /// Models `rlm.find_models` may search: auth-configured, and not on a
     /// stale or expired provider credential (probe answered once per provider).
+    /// The live Prime Inference models for the stored credentials, in
+    /// server order. Empty when no credentialed fetch has landed:
+    /// `resolve(None)` returns the compiled table, not the live one, so
+    /// the startup chain's live fallback must source this snapshot, never
+    /// the uncredentialed base (which would substitute compiled entries
+    /// and pick a model whose provider may not be authenticated).
+    pub fn live_prime_inference_models(&mut self) -> Vec<Model> {
+        self.prime_credentials()
+            .and_then(|credentials| self.catalog.live_prime_inference_snapshot(&credentials))
+            .unwrap_or_default()
+    }
+
     pub fn get_rlm_searchable_models(&self) -> Vec<&Model> {
         let mut status_by_provider: HashMap<&str, bool> = HashMap::new();
         self.get_available()
@@ -531,29 +543,46 @@ impl ModelRegistry {
     /// private routes). Both fetches are awaited, so the resolved catalog
     /// reflects them when the call returns.
     pub async fn refresh_available_models(&mut self) -> Vec<Model> {
-        self.refresh_available_models_forced(false).await
+        self.refresh_available_models_for_trigger(pa_models::RefreshTrigger::PickerOpen)
+            .await
+            .0
     }
 
     /// [`ModelRegistry::refresh_available_models`] with the refresh trigger's
-    /// gating: forced triggers (startup, auth change) skip the hourly catalog
-    /// gate, picker-open keeps it.
+    /// gating: forced triggers (startup, auth change, reload) skip the hourly
+    /// catalog gate, picker-open keeps it.
     pub async fn refresh_available_models_with_trigger(
         &mut self,
         trigger: pa_models::RefreshTrigger,
     ) -> Vec<Model> {
-        self.refresh_available_models_forced(trigger.forced()).await
+        self.refresh_available_models_for_trigger(trigger).await.0
     }
 
-    /// The awaited refresh body: reload, the gated-or-forced chain fetch,
-    /// then the auth-filtered catalog.
-    async fn refresh_available_models_forced(&mut self, force: bool) -> Vec<Model> {
+    /// Force-refresh both catalog layers (provider catalog + the account's
+    /// scoped Prime Inference snapshot, which carries its authorized private
+    /// routes) via [`pa_models::RefreshTrigger::Reload`], bypassing the 1-hour
+    /// TTL and reloading this registry in place. Failed fetches report a
+    /// non-fatal [`pa_models::CatalogRefreshReport`].
+    pub async fn force_refresh_catalog(&mut self) -> pa_models::CatalogRefreshReport {
+        self.refresh_available_models_for_trigger(pa_models::RefreshTrigger::Reload)
+            .await
+            .1
+    }
+
+    /// The awaited refresh body: reload, the trigger-gated chain fetch,
+    /// then the auth-filtered catalog and refresh report.
+    async fn refresh_available_models_for_trigger(
+        &mut self,
+        trigger: pa_models::RefreshTrigger,
+    ) -> (Vec<Model>, pa_models::CatalogRefreshReport) {
         self.refresh();
         let credentials = self.prime_credentials();
-        self.catalog
-            .refresh_with_credentials(force, credentials.as_ref())
+        let report = self
+            .catalog
+            .refresh_with_credentials_report(trigger, credentials.as_ref())
             .await;
         self.load_models();
-        self.get_available().into_iter().cloned().collect()
+        (self.get_available().into_iter().cloned().collect(), report)
     }
 
     /// Resolve request auth: API key + merged headers for a model.

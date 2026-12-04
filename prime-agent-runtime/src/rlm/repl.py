@@ -7,6 +7,7 @@ next to this file. Cells execute with top-level await in one persistent
 
 from __future__ import annotations
 
+import _thread
 import ast
 import asyncio
 import codecs
@@ -32,6 +33,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from . import file_guard
 from .factory import schedule_activity
 from .bash import _kill_live_handles, _rehydrate_persistent_shells
 
@@ -93,6 +95,10 @@ _active: dict[str, asyncio.Task[Any]] = {}
 _interrupted: set[str] = set()
 _cell_counter = 0
 _pending_host: dict[str, "asyncio.Future[dict[str, Any]]"] = {}
+# Synchronous host requests by id: [reply-ready event, reply]. The reader
+# thread fills them directly, so a blocked loop thread is no obstacle.
+_pending_host_sync: dict[str, list[Any]] = {}
+_host_sync_closed = False
 # Set on the loop thread once stdin hits EOF or a shutdown request arrives; no
 # host reply can arrive after that, so waiting (and future) host_request calls fail.
 _host_closed = False
@@ -117,13 +123,19 @@ _handoff_interrupted: set[str] = set()
 # Execute handlers run as tasks so a new cell can start while a backgrounded
 # one waits at an await point; shutdown cancels the set.
 _cell_tasks: "set[asyncio.Task[None]]" = set()
+# The request behind each running cell's `<cell-N>` code file: names the cell
+# that holds the kernel in a KernelBusy refusal.
+_cell_files: dict[str, str] = {}
 # How long a new cell waits for a running cell's synchronous code to reach
 # an await point before the kernel refuses it.
 _SYNC_CELL_ADMISSION_WAIT_S = 5.0
 _KERNEL_BUSY_SYNC_CELL = (
-    "A backgrounded cell is running synchronous code, so this cell did not run. "
-    "A new cell can start while the backgrounded cell waits at an await point. "
-    "Try again later, or end the turn and read the cell's completion notice when it arrives."
+    "cell '{holder}' is running blocking code and holds the kernel, so this cell did not run. "
+    'Retry with `stop_cell: "{holder}"` to stop it and run this cell.'
+)
+_KERNEL_BUSY_UNKNOWN_CELL = (
+    "a backgrounded cell is running blocking code and holds the kernel, so this cell did not run. "
+    "Retry with `stop_cell` set to the cell id from its auto-background notice to stop it and run this cell."
 )
 
 
@@ -137,17 +149,34 @@ def _send(event: dict[str, Any]) -> None:
     partial frame on the wire, and the next frame's bytes complete a corrupt
     line that the host answers by replacing the kernel. The interrupt path
     targets the main thread, so other threads need no mask; platforms without
-    `pthread_sigmask` cancel the task instead of raising into the write.
+    `pthread_sigmask` (Windows) park the Python SIGINT handler across the
+    write and re-deliver any deferred interrupt once the frame finishes.
     """
     data = (json.dumps(event, separators=(",", ":")) + "\n").encode()
-    mask_sigint = threading.current_thread() is threading.main_thread() and hasattr(
-        signal, "pthread_sigmask"
+    on_main = threading.current_thread() is threading.main_thread()
+    mask_sigint = on_main and hasattr(signal, "pthread_sigmask")
+    defer_sigint = (
+        on_main
+        and not mask_sigint
+        and hasattr(signal, "signal")
+        and hasattr(signal, "SIGINT")
     )
+    deferred = False
+    deferred_frame: types.FrameType | None = None
+    previous_handler: Any = None
     with _write_lock:
         view = memoryview(data)
         previous_mask = (
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT}) if mask_sigint else None
         )
+        if defer_sigint:
+
+            def _defer_sigint(signum: int, frame: types.FrameType | None) -> None:
+                nonlocal deferred, deferred_frame
+                deferred = True
+                deferred_frame = frame
+
+            previous_handler = signal.signal(signal.SIGINT, _defer_sigint)
         try:
             while view:
                 view = view[os.write(_protocol_fd, view) :]
@@ -159,6 +188,13 @@ def _send(event: dict[str, Any]) -> None:
         finally:
             if previous_mask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+            if defer_sigint and previous_handler is not None:
+                signal.signal(signal.SIGINT, previous_handler)
+    if deferred:
+        if callable(previous_handler):
+            previous_handler(signal.SIGINT, deferred_frame)
+        elif previous_handler is not getattr(signal, "SIG_IGN", None):
+            _thread.interrupt_main()
 
 
 def _check_payload(event: str, data: dict[str, Any]) -> None:
@@ -212,22 +248,42 @@ def active_cell_task() -> asyncio.Task[Any] | None:
     return next((task for task in reversed(tasks) if not task.done()), None)
 
 
-def _beside_sync_cell() -> bool:
-    """Whether a cell is running and the loop thread is inside cell code.
+def _loop_cell_files() -> list[str]:
+    """The `<cell-N>` code files on the loop thread's stack, innermost first.
 
     A cell waiting at an await point has no frame on the main thread's
     stack; a cell running synchronous code (or blocked in a sync call) does.
     Read from the reader thread, so the answer is a snapshot.
     """
-    with _interrupt_lock:
-        if not _active:
-            return False
+    files: list[str] = []
     frame = sys._current_frames().get(threading.main_thread().ident)  # noqa: SLF001
     while frame is not None:
         if frame.f_code.co_filename.startswith("<cell-"):
-            return True
+            files.append(frame.f_code.co_filename)
         frame = frame.f_back
-    return False
+    return files
+
+
+def _beside_sync_cell() -> bool:
+    """Whether a cell is running and the loop thread is inside cell code."""
+    with _interrupt_lock:
+        if not _active:
+            return False
+    return bool(_loop_cell_files())
+
+
+def _kernel_busy_message() -> str:
+    """The refusal naming the cell whose code holds the loop thread.
+
+    The outermost running cell's frame names it: inner frames can belong to
+    functions defined by earlier cells, finished or still running.
+    """
+    files = _loop_cell_files()
+    with _interrupt_lock:
+        holders = [_cell_files[name] for name in files if name in _cell_files]
+    if not holders:
+        return _KERNEL_BUSY_UNKNOWN_CELL
+    return _KERNEL_BUSY_SYNC_CELL.format(holder=holders[-1])
 
 
 def _admit_beside_sync_cell(req: dict[str, Any], queue: asyncio.Queue[dict[str, Any]]) -> None:
@@ -249,7 +305,7 @@ def _admit_beside_sync_cell(req: dict[str, Any], queue: asyncio.Queue[dict[str, 
             if interrupted:
                 _send({"event": "error", "id": rid, "ename": "KeyboardInterrupt", "evalue": "", "traceback": ["KeyboardInterrupt\n"]})
             else:
-                _send({"event": "error", "id": rid, "ename": "KernelBusy", "evalue": _KERNEL_BUSY_SYNC_CELL, "traceback": []})
+                _send({"event": "error", "id": rid, "ename": "KernelBusy", "evalue": _kernel_busy_message(), "traceback": []})
             _send({"event": "done", "id": rid, "status": "error"})
             return
         time.sleep(0.02)
@@ -271,6 +327,42 @@ async def host_request(data: dict[str, Any]) -> dict[str, Any]:
         return await future
     finally:
         _pending_host.pop(rid, None)
+
+
+def host_request_sync(data: dict[str, Any]) -> dict[str, Any]:
+    """Send one typed request to the host and block until its raw reply.
+
+    For synchronous APIs (a harness write in a cell): the reader thread
+    resolves the reply without the event loop, so blocking the loop thread
+    here cannot deadlock."""
+    if _loop is None:
+        raise RuntimeError("repl runtime is not serving")
+    if _host_closed:
+        raise RuntimeError("host connection closed; host_request cannot be answered")
+    _check_payload("host_request", data)
+    rid = uuid.uuid4().hex
+    slot: list[Any] = [threading.Event(), None]
+    _pending_host_sync[rid] = slot
+    try:
+        if _host_sync_closed:
+            raise RuntimeError("host connection closed; host_request cannot be answered")
+        _send({"event": "host_request", "id": rid, "data": data})
+        slot[0].wait()
+        return slot[1]
+    finally:
+        _pending_host_sync.pop(rid, None)
+
+
+def _fail_pending_sync_host_requests() -> None:
+    """Reader-thread half of teardown for synchronous waiters: no reply can
+    arrive anymore, and their thread may be the loop thread itself."""
+    global _host_sync_closed
+    _host_sync_closed = True
+    for slot in list(_pending_host_sync.values()):
+        if slot[0].is_set():
+            continue  # its reply already arrived
+        slot[1] = {"status": "error", "error": "host connection closed; host_request cannot be answered"}
+        slot[0].set()
 
 
 def _fail_pending_host_requests() -> None:
@@ -296,6 +388,11 @@ def teardown_started() -> bool:
 def _resolve_host_reply(rid: str, data: dict[str, Any]) -> None:
     """Reader-thread half of the host bridge; late/unknown replies are dropped."""
     assert _loop is not None
+    slot = _pending_host_sync.get(rid)
+    if slot is not None:
+        slot[1] = data
+        slot[0].set()
+        return
 
     def deliver() -> None:
         future = _pending_host.get(rid)
@@ -552,24 +649,18 @@ def _request_interrupt(target: str | None) -> None:
             return
         else:
             return
-    # SIGINT must land on the main thread, where cells execute. Windows has no
-    # signal.pthread_kill: fall back to cancelling the active task on the loop
-    # (sync-blocked cells and the finishing repr/drain cannot be broken there;
-    # best-effort parity).
+    # SIGINT must land on the main thread, where cells execute. POSIX sends it
+    # via signal.pthread_kill; Windows lacks pthread_kill, so _thread.interrupt_main
+    # trips the same main-thread _sigint_handler (breaking pure-Python sync cells,
+    # Windows time.sleep, and the finishing repr/drain while preserving
+    # _sigint_targets revalidation and snapshot/restore SIGINT parking).
     if hasattr(signal, "pthread_kill"):
         signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
-        if _loop is not None:
-            # Wake the selector so a cancel scheduled by the handler runs promptly.
-            _loop.call_soon_threadsafe(lambda: None)
-        return
-    if _loop is not None and task is not None:
-
-        def cancel_active() -> None:
-            if _active.get(rid) is task and not task.done():
-                _interrupted.add(rid)
-                task.cancel()
-
-        _loop.call_soon_threadsafe(cancel_active)
+    else:
+        _thread.interrupt_main()
+    if _loop is not None:
+        # Wake the selector so a cancel scheduled by the handler runs promptly.
+        _loop.call_soon_threadsafe(lambda: None)
 
 
 def _consume_pending_interrupt(rid: str) -> bool:
@@ -755,7 +846,8 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
     # release: the provisioner sends it after every restore attempt
     # (a refused restore included), so arming on it would collect
     # persisted runs before the host's gates permitted any command.
-    if not req.get("runtime_bootstrap"):
+    runtime_bootstrap = bool(req.get("runtime_bootstrap"))
+    if not runtime_bootstrap:
         # The first executed command the host dispatches is the
         # factory arm's release: no restore ran (a fresh namespace)
         # or the restore already proved itself, and the host only
@@ -769,9 +861,12 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
     cell_id = req["id"]
     _cell_counter += 1
     filename = f"<cell-{_cell_counter}>"
+    with _interrupt_lock:
+        _cell_files[filename] = cell_id
     execution = _CellExecution()
     cell_token = _current_cell.set(cell_id)
     execution_token = _current_cell_execution.set(execution)
+    suppress_token = file_guard.enter_suppress() if runtime_bootstrap else None
     try:
         codes, has_trailing = _compile_cell(req["code"], filename)
         assert _loop is not None
@@ -803,8 +898,12 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
             _send(error)
         _send({"event": "done", "id": cell_id, "status": status})
     finally:
+        if suppress_token is not None:
+            file_guard.exit_suppress(suppress_token)
         execution.owner = None
         execution.finished.set()
+        with _interrupt_lock:
+            del _cell_files[filename]
         _current_cell_execution.reset(execution_token)
         _current_cell.reset(cell_token)
 
@@ -1331,22 +1430,24 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
             # realpath resolves symlinks, so aliased paths cannot silently clobber the payload.
             if os.path.realpath(req["path"]) == os.path.realpath(req["manifest_path"]):
                 return {"error": "path and manifest_path must differ"}
-            return _snapshot_state(
+            with file_guard.suppress():
+                return _snapshot_state(
+                    ns,
+                    req["path"],
+                    req["manifest_path"],
+                    req.get("max_bytes", DEFAULT_SNAPSHOT_MAX_BYTES),
+                    req.get("max_variable_bytes", DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES),
+                    prune,
+                    committed,
+                )
+        with file_guard.suppress():
+            return _restore_state(
                 ns,
                 req["path"],
-                req["manifest_path"],
+                committed,
                 req.get("max_bytes", DEFAULT_SNAPSHOT_MAX_BYTES),
                 req.get("max_variable_bytes", DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES),
-                prune,
-                committed,
             )
-        return _restore_state(
-            ns,
-            req["path"],
-            committed,
-            req.get("max_bytes", DEFAULT_SNAPSHOT_MAX_BYTES),
-            req.get("max_variable_bytes", DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES),
-        )
 
     assert _loop is not None
     task = _loop.create_task(run())
@@ -1428,15 +1529,16 @@ def _flush_final_snapshot(ns: dict[str, Any]) -> None:
     if target is None:
         return
     try:
-        _snapshot_state(
-            ns,
-            target["path"],
-            target["manifest_path"],
-            target["max_bytes"],
-            target["max_variable_bytes"],
-            False,
-            None,
-        )
+        with file_guard.suppress():
+            _snapshot_state(
+                ns,
+                target["path"],
+                target["manifest_path"],
+                target["max_bytes"],
+                target["max_variable_bytes"],
+                False,
+                None,
+            )
     except BaseException:  # noqa: BLE001 - never block or crash the shutdown path
         pass
 
@@ -1618,27 +1720,15 @@ def _cap_bash_activity_frame(frame: dict[str, Any]) -> None:
     from the oldest end: a tail keeps its newest lines, a list keeps its
     newest rows.
     """
+    from .bash import _cap_activity_rows, _cap_tail_text
+
     tail = frame.get("tail")
     if isinstance(tail, str):
-        while len(json.dumps(frame)) > 16_384:
-            excess = len(json.dumps(frame)) - 16_384
-            keep = max(0, len(tail) - excess // 6 - 1)
-            if keep >= len(tail):
-                # The frame cannot fit no matter how the payload shrinks
-                # (oversized request metadata): emit the smallest frame
-                # instead of looping forever on the reader thread.
-                frame["tail"] = ""
-                break
-            tail = tail[-keep:] if keep else ""
-            frame["tail"] = tail
+        frame["tail"] = _cap_tail_text(frame, tail, min_keep=0)
         return
     rows = frame.get("activities")
-    while len(json.dumps(frame)) > 16_384 and isinstance(rows, list) and len(rows) > 1:
-        victim = next(
-            (index for index, row in enumerate(rows) if row.get("status") != "running"),
-            0,
-        )
-        rows.pop(victim)
+    if isinstance(rows, list):
+        _cap_activity_rows(frame, rows)
 
 
 
@@ -1749,6 +1839,7 @@ def _handle_request_line(raw: bytes, queue: asyncio.Queue[dict[str, Any]]) -> No
     if rtype == "shutdown":
         # No host reply follows a shutdown; a cell awaiting host_request
         # must fail now or it would block _serve from ever consuming this.
+        _fail_pending_sync_host_requests()
         _loop.call_soon_threadsafe(_fail_pending_host_requests)
     _loop.call_soon_threadsafe(queue.put_nowait, req)
 
@@ -1770,6 +1861,7 @@ def _read_requests(stdin_fd: int, queue: asyncio.Queue[dict[str, Any]]) -> None:
     # Host closed stdin: shut the runtime down. The marker distinguishes
     # this from the host's explicit shutdown request (which runs after the
     # host flushed its own final snapshot, so no runtime-side flush runs).
+    _fail_pending_sync_host_requests()
     _loop.call_soon_threadsafe(_fail_pending_host_requests)
     _loop.call_soon_threadsafe(queue.put_nowait, {"type": "shutdown", "eof": True})
 
@@ -1928,6 +2020,7 @@ def main() -> None:
     if hasattr(signal, "pthread_sigmask"):
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
     signal.signal(signal.SIGINT, _sigint_handler)
+    file_guard.install()
     threading.Thread(target=_read_requests, args=(stdin_fd, queue), daemon=True).start()
 
     _send({"event": "ready", "protocol": PROTOCOL_VERSION, "python": platform.python_version()})

@@ -37,20 +37,29 @@ use super::meta::{self, PrimeAgentEventPhase, PrimeAgentOutcome, PrimeAgentSessi
 use super::producer::{self, UpdateProducer};
 use super::types;
 use super::wire_config::{
-    fetch_available_models, fetch_connection_state, handle_set_config_option,
-    picker_options_from_state, refresh_wire_config, HostedConfig,
+    context_window_from_state, fetch_available_models, fetch_connection_state,
+    handle_set_config_option, picker_options_from_state, refresh_wire_config, HostedConfig,
 };
 use super::wire_events::{self, WireMappingState};
 
 /// Response timeout for session-scoped commands.
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-enum LinkFrame {
-    Event(Value),
+/// One frame the link's reader classified, in wire order.
+enum ReadFrame {
     Response(DaemonResponse),
+    Frame(LinkFrame),
+}
+
+/// A frame for the link's consumer (responses go to their waiters).
+pub(crate) enum LinkFrame {
+    Event(Value),
     /// The daemon-global heartbeat-catalog broadcast the supervisor
     /// re-broadcasts to every client (`heartbeats_changed`).
     HeartbeatsChanged,
+    /// A worker re-host moved an attached session to a new active id
+    /// (`session_binding`).
+    SessionBinding(Value),
 }
 
 /// A client connection to the supervisor socket: JSONL command envelopes
@@ -62,16 +71,18 @@ pub(crate) struct DaemonLink {
     /// frame the reader read is delivered): every new request fails
     /// fast instead of waiting for a response no one will send.
     closed: Arc<std::sync::atomic::AtomicBool>,
-    frames: Mutex<mpsc::UnboundedReceiver<LinkFrame>>,
+    frames: Mutex<mpsc::UnboundedReceiver<ReadFrame>>,
     protocol_version: u64,
     /// The daemon hello's advertised server capabilities: the gate for
     /// capability-scoped worker commands.
     server_capabilities: Vec<String>,
     next_request_id: std::sync::atomic::AtomicU64,
+    /// The mode name that prefixes request and client ids (`acp`, `a2a`).
+    label: &'static str,
 }
 
 impl DaemonLink {
-    async fn connect(socket_path: &Path) -> anyhow::Result<Self> {
+    pub(crate) async fn connect(socket_path: &Path, label: &'static str) -> anyhow::Result<Self> {
         let stream = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             pa_types::platform::transport::connect_transport(socket_path),
@@ -80,7 +91,7 @@ impl DaemonLink {
         .map_err(|_| anyhow::anyhow!("timed out connecting to the daemon socket"))??;
         let (reader_half, writer_half) = stream.split();
         let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
-        let (frame_tx, frame_rx) = mpsc::unbounded_channel::<LinkFrame>();
+        let (frame_tx, frame_rx) = mpsc::unbounded_channel::<ReadFrame>();
         let (hello_tx, hello_rx) = oneshot::channel::<Value>();
         let pending: Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<DaemonResponse>>>> =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
@@ -129,13 +140,16 @@ impl DaemonLink {
                         else {
                             continue;
                         };
-                        let _ = frame_tx.send(LinkFrame::Response(response));
+                        let _ = frame_tx.send(ReadFrame::Response(response));
                     }
                     "session_event" => {
-                        let _ = frame_tx.send(LinkFrame::Event(value));
+                        let _ = frame_tx.send(ReadFrame::Frame(LinkFrame::Event(value)));
                     }
                     "heartbeats_changed" => {
-                        let _ = frame_tx.send(LinkFrame::HeartbeatsChanged);
+                        let _ = frame_tx.send(ReadFrame::Frame(LinkFrame::HeartbeatsChanged));
+                    }
+                    "session_binding" => {
+                        let _ = frame_tx.send(ReadFrame::Frame(LinkFrame::SessionBinding(value)));
                     }
                     _ => {}
                 }
@@ -174,7 +188,35 @@ impl DaemonLink {
             protocol_version: version,
             server_capabilities,
             next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label,
         })
+    }
+
+    /// The next event or broadcast frame, in wire order. Responses are
+    /// handed to their waiters on the way, so every event the daemon sent
+    /// before a response is returned before that response resolves. `None`
+    /// once the socket closed: the pending requests fail and later requests
+    /// fail fast. One consumer task calls this.
+    pub(crate) async fn next_frame(&self) -> Option<LinkFrame> {
+        let mut frames = self.frames.lock().await;
+        loop {
+            match frames.recv().await {
+                Some(ReadFrame::Response(response)) => {
+                    let id = response.id.clone().unwrap_or_default();
+                    if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
+                        let _ = tx.send(response);
+                    }
+                }
+                Some(ReadFrame::Frame(frame)) => return Some(frame),
+                None => {
+                    // The flag goes up before the clear; `dispatch` covers
+                    // the race.
+                    self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.pending.lock().unwrap().clear();
+                    return None;
+                }
+            }
+        }
     }
 
     /// Send one command envelope and wait for the matching response
@@ -209,16 +251,35 @@ impl DaemonLink {
         self.exchange(command, None).await
     }
 
-    /// One exchange: register the response slot, send the envelope, and
-    /// wait for the answer.
+    /// One exchange: send the envelope, then wait for the answer.
     async fn exchange(
         &self,
         command: DaemonCommand,
         timeout: Option<std::time::Duration>,
     ) -> anyhow::Result<DaemonResponse> {
+        let (id, rx) = self.dispatch(command)?;
+        match timeout {
+            Some(timeout) => tokio::time::timeout(timeout, rx).await.map_err(|_| {
+                self.pending.lock().unwrap().remove(&id);
+                anyhow::anyhow!("timed out waiting for the daemon response")
+            })?,
+            None => rx.await,
+        }
+        .map_err(|_| anyhow::anyhow!("the daemon connection closed mid-request"))
+    }
+
+    /// Register the response slot and queue the envelope on the writer,
+    /// synchronously: commands dispatched one after another reach the
+    /// socket in that order. The receiver answers once the response
+    /// arrives; it fails when the link closes first.
+    pub(crate) fn dispatch(
+        &self,
+        command: DaemonCommand,
+    ) -> anyhow::Result<(String, oneshot::Receiver<DaemonResponse>)> {
         use std::sync::atomic::Ordering;
         let id = format!(
-            "acp-{}",
+            "{}-{}",
+            self.label,
             self.next_request_id.fetch_add(1, Ordering::SeqCst) + 1
         );
         let envelope = DaemonCommandEnvelope {
@@ -228,7 +289,7 @@ impl DaemonLink {
                 name: DAEMON_PROTOCOL_NAME.to_string(),
                 version: self.protocol_version,
             },
-            client_id: Some(format!("acp:{}", std::process::id())),
+            client_id: Some(format!("{}:{}", self.label, std::process::id())),
             command,
         };
         let line = serde_json::to_string(&envelope)?;
@@ -249,14 +310,7 @@ impl DaemonLink {
             self.pending.lock().unwrap().remove(&id);
             anyhow::bail!("the daemon connection is closed");
         }
-        match timeout {
-            Some(timeout) => tokio::time::timeout(timeout, rx).await.map_err(|_| {
-                self.pending.lock().unwrap().remove(&id);
-                anyhow::anyhow!("timed out waiting for the daemon response")
-            })?,
-            None => rx.await,
-        }
-        .map_err(|_| anyhow::anyhow!("the daemon connection closed mid-request"))
+        Ok((id, rx))
     }
 }
 
@@ -306,6 +360,9 @@ pub(crate) struct HostedSession {
     /// previous turn's stop reason (read after the settlement for the
     /// stop-reason response).
     assistant_stop_reason: Option<pa_types::ai::StopReason>,
+    /// Aggregated token usage across assistant model calls in the running
+    /// prompt turn, cleared at `admit_prompt` so model-less turns emit `None`.
+    turn_usage: Option<types::AcpUsage>,
     /// The event mapping state lives and dies with the session, like TS.
     mapping: WireMappingState,
     observed_children: std::collections::HashSet<String>,
@@ -367,15 +424,14 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
         }
     });
 
-    let link = Arc::new(DaemonLink::connect(&options.socket_path).await?);
+    let link = Arc::new(DaemonLink::connect(&options.socket_path, "acp").await?);
     let state = Arc::new(Mutex::new(DaemonAcpState::default()));
 
     {
         let link = Arc::clone(&link);
         let state = Arc::clone(&state);
         tokio::spawn(async move {
-            let mut frames = link.frames.lock().await;
-            while let Some(frame) = frames.recv().await {
+            while let Some(frame) = link.next_frame().await {
                 match frame {
                     LinkFrame::Event(frame) => {
                         let event = frame.get("event").cloned().unwrap_or(Value::Null);
@@ -392,6 +448,12 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                             if let Some(stop) = wire_events::assistant_stop(&event) {
                                 current.assistant_stop_reason = stop.stop_reason;
                             }
+                            if let Some(call_usage) = wire_events::assistant_usage(&event) {
+                                current
+                                    .turn_usage
+                                    .get_or_insert_with(types::AcpUsage::default)
+                                    .add(&call_usage);
+                            }
                             if event.get("type").and_then(Value::as_str) == Some("rlm_child_update")
                             {
                                 if let Some(id) = event
@@ -402,6 +464,12 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                                     current.observed_children.insert(id.to_string());
                                 }
                             }
+                            current.mapping.set_context_window(
+                                current
+                                    .config
+                                    .context_window
+                                    .load(std::sync::atomic::Ordering::Relaxed),
+                            );
                             let turn_id = current.producer.active_prompt_turn().await;
                             for update in wire_events::wire_updates(&event, &mut current.mapping) {
                                 let _ = current
@@ -436,12 +504,8 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                             });
                         }
                     }
-                    LinkFrame::Response(response) => {
-                        let id = response.id.clone().unwrap_or_default();
-                        if let Some(tx) = link.pending.lock().unwrap().remove(&id) {
-                            let _ = tx.send(response);
-                        }
-                    }
+                    // The ACP mode keeps its startup binding.
+                    LinkFrame::SessionBinding(_) => {}
                     // Heartbeats are connection-scoped, not session events,
                     // so the consumer maps the broadcast directly instead of
                     // `wire_updates`: TS publishes the change at origin turn 0
@@ -467,13 +531,6 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                     }
                 }
             }
-            // The reader hit the socket close and every frame it read
-            // has been delivered: fail the still-pending requests
-            // (dropping a sender answers with the mid-request error)
-            // and fail every later request fast. The flag goes up
-            // before the clear; `request` covers the race.
-            link.closed.store(true, std::sync::atomic::Ordering::SeqCst);
-            link.pending.lock().unwrap().clear();
         });
     }
     bind_daemon_session(&link, &state, &options).await?;
@@ -792,9 +849,10 @@ async fn admit_prompt(
         return Err("A prompt turn is already running for this ACP session".to_string());
     }
     let admission_id = format!("prompt-admission:{}", uuid::Uuid::new_v4());
-    // The stop reason is per-turn: a turn that runs no model call (a
-    // slash command) must not inherit the previous turn's stop reason.
+    // Stop reason and token usage are per-turn: a turn that runs no model
+    // call (a slash command) must not inherit the previous turn's values.
     hosted.assistant_stop_reason = None;
+    hosted.turn_usage = None;
     hosted.turn = Some(ActiveTurn {
         admission_id: admission_id.clone(),
         cancelled: false,
@@ -956,7 +1014,7 @@ async fn run_cancel_stop(
 /// TS `stopSessionWork`: abort the worker's running and queued work, stop
 /// the owned admission (a prompt sent before the stop but committed after
 /// the abort), wait the idle, then cancel the RLM children.
-async fn stop_session_work(
+pub(crate) async fn stop_session_work(
     link: &Arc<DaemonLink>,
     daemon_session_id: &str,
     admission_id: Option<&str>,
@@ -1057,26 +1115,7 @@ async fn acquire_stop_input_pause(
         hosted.input_pause_key = Some(lease_key.clone());
         (hosted.daemon_active_session_id.clone(), lease_key)
     };
-    let response = link
-        .request(DaemonCommand::AcquireSessionInputPause {
-            id: None,
-            active_session_id: daemon_session_id.clone(),
-            lease_key: lease_key.clone(),
-            rest: Map::default(),
-        })
-        .await?;
-    if !response.success {
-        anyhow::bail!(response
-            .error
-            .unwrap_or_else(|| "unknown error".to_string()));
-    }
-    let pause_id = response
-        .data
-        .unwrap_or(Value::Null)
-        .get("pauseId")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| anyhow::anyhow!("the daemon returned no session input pause id"))?;
+    let pause_id = acquire_session_input_pause(link, &daemon_session_id, &lease_key).await?;
     {
         let mut guard = state.lock().await;
         if let Some(hosted) = guard
@@ -1093,7 +1132,36 @@ async fn acquire_stop_input_pause(
     })
 }
 
-async fn release_session_input_pause(
+/// Take a session input pause (queued input does not start turns while it
+/// is held) and answer its pause id.
+pub(crate) async fn acquire_session_input_pause(
+    link: &Arc<DaemonLink>,
+    daemon_session_id: &str,
+    lease_key: &str,
+) -> anyhow::Result<String> {
+    let response = link
+        .request(DaemonCommand::AcquireSessionInputPause {
+            id: None,
+            active_session_id: daemon_session_id.to_string(),
+            lease_key: lease_key.to_string(),
+            rest: Map::default(),
+        })
+        .await?;
+    if !response.success {
+        anyhow::bail!(response
+            .error
+            .unwrap_or_else(|| "unknown error".to_string()));
+    }
+    response
+        .data
+        .unwrap_or(Value::Null)
+        .get("pauseId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("the daemon returned no session input pause id"))
+}
+
+pub(crate) async fn release_session_input_pause(
     link: &Arc<DaemonLink>,
     daemon_session_id: &str,
     pause_id: &str,
@@ -1272,12 +1340,16 @@ pub(crate) async fn admit_session(
             .await
             .unwrap_or_default(),
     );
+    let context_window = context_window_from_state(state_value.as_ref(), &models);
     let published = picker_options_from_state(state_value.as_ref(), &models);
     let config = Arc::new(HostedConfig {
         queue: tokio::sync::Mutex::new(()),
         published: tokio::sync::Mutex::new(published),
         models: tokio::sync::Mutex::new(models),
+        context_window: std::sync::atomic::AtomicU64::new(context_window),
     });
+    let mut mapping = WireMappingState::default();
+    mapping.set_context_window(context_window);
     let mut hosted = HostedSession {
         acp_session_id: acp_session_id.clone(),
         daemon_active_session_id: binding.active_session_id.clone(),
@@ -1290,7 +1362,8 @@ pub(crate) async fn admit_session(
         cancel_task: None,
         turn: None,
         assistant_stop_reason: None,
-        mapping: WireMappingState::default(),
+        turn_usage: None,
+        mapping,
         observed_children: std::collections::HashSet::new(),
         steering: Arc::default(),
     };
@@ -1754,6 +1827,8 @@ fn cancelled_response(id: &Value) -> Value {
         id,
         &serde_json::to_value(types::AcpStopReasonResponse {
             stop_reason: types::AcpStopReason::Cancelled,
+            usage: None,
+            meta: None,
         })
         .expect("serializes"),
     )
@@ -2021,15 +2096,17 @@ async fn prompt_turn(
         }
         break status;
     };
+    let semantic_meta = fetch_semantic_edges_meta(link, &hosted_daemon_session_id).await;
     // The stop reason follows the TS mapping (acp-stop-reason.ts) plus the
-    // turn's final assistant stop reason (#3363): the abort flag read after
-    // the settlement, the settlement's status (`pending.status`), not the
-    // first observation's, and the newest assistant stop reason — the link's
-    // one frame consumer applies every message_end (the autonomous
-    // continuations' included, since they run inside the waits above) before
-    // the response that ended each wait resolved, so this read after the
-    // settlement sees the run's final one.
-    let (cancelled, assistant_stop_reason) = {
+    // turn's final assistant stop reason (#3363): read the abort flag AFTER
+    // `fetch_semantic_edges_meta` resolves so a `session/cancel` arriving
+    // during that await is never lost, alongside the settlement's status
+    // (`pending.status`), not the first observation's, and the newest
+    // assistant stop reason — the link's one frame consumer applies every
+    // message_end (the autonomous continuations' included, since they run
+    // inside the waits above) before the response that ended each wait
+    // resolved, so this read sees the run's final one.
+    let (cancelled, assistant_stop_reason, turn_usage) = {
         let guard = state.lock().await;
         (
             turn_cancelled(&guard, admission_id),
@@ -2037,13 +2114,25 @@ async fn prompt_turn(
                 .session
                 .as_ref()
                 .and_then(|hosted| hosted.assistant_stop_reason),
+            guard
+                .session
+                .as_ref()
+                .and_then(|hosted| hosted.turn_usage.clone()),
         )
     };
+    if cancelled {
+        return cancelled_response(&id);
+    }
     let stop_reason =
-        meta::acp_stop_reason_for_status(cancelled, Some(&settled_status), assistant_stop_reason);
+        meta::acp_stop_reason_for_status(false, Some(&settled_status), assistant_stop_reason);
     jsonrpc::response(
         &id,
-        &serde_json::to_value(types::AcpStopReasonResponse { stop_reason }).expect("serializes"),
+        &serde_json::to_value(types::AcpStopReasonResponse {
+            stop_reason,
+            usage: turn_usage,
+            meta: semantic_meta,
+        })
+        .expect("serializes"),
     )
 }
 
@@ -2139,6 +2228,30 @@ async fn fetch_rlm_children(
         .cloned()
         .and_then(|children| children.as_array().cloned())
         .ok_or_else(|| anyhow::anyhow!("get_rlm_children answered no children array"))
+}
+
+/// Fetch the session tree's folded Verifiers semantic-edge set from the worker
+/// (`get_semantic_edges`) and wrap it in `_meta["ai.prime.acp/semantic-edges-v1"]`
+/// when non-empty. Best-effort: an older daemon or failed read degrades to `None`
+/// rather than failing the prompt or close.
+async fn fetch_semantic_edges_meta(
+    link: &Arc<DaemonLink>,
+    active_session_id: &str,
+) -> Option<Value> {
+    let response = link
+        .request(DaemonCommand::GetSemanticEdges {
+            id: None,
+            active_session_id: active_session_id.to_string(),
+            rest: Map::default(),
+        })
+        .await
+        .ok()?;
+    if !response.success {
+        return None;
+    }
+    let edge_set: pa_core::session_engine::semantic_edges::SemanticEdgeSet =
+        serde_json::from_value(response.data?).ok()?;
+    meta::semantic_edges_meta(&edge_set)
 }
 
 /// TS `outstandingSubagentCount`: the roster's live statuses, verbatim.
@@ -2244,6 +2357,7 @@ async fn handle_session_close(
                     // producer fences (TS `await configTask`).
                     let _ = config.queue.lock().await;
                     producer.close().await;
+                    let semantic_meta = fetch_semantic_edges_meta(link, &daemon_session_id).await;
                     let _ =
                         clear_connection_servers(link, &daemon_session_id, &owner_id, state).await;
                     let mut guard = state.lock().await;
@@ -2265,7 +2379,7 @@ async fn handle_session_close(
                     guard
                         .session
                         .take_if(|hosted| hosted.acp_session_id == session_id);
-                    Ok(())
+                    Ok(semantic_meta)
                 }
                 Err(error) => Err(error),
             }
@@ -2288,8 +2402,12 @@ async fn handle_session_close(
     }
     let _ = close_done.send(true);
     match close_result {
-        Ok(()) => {
-            let _ = tx.send(jsonrpc::response(&id, &json!({})));
+        Ok(semantic_meta) => {
+            let payload = match semantic_meta {
+                Some(meta) => json!({ "_meta": meta }),
+                None => json!({}),
+            };
+            let _ = tx.send(jsonrpc::response(&id, &payload));
         }
         Err(error) => {
             let _ = tx.send(super::internal_error(&id, &error.to_string()));
@@ -2362,6 +2480,7 @@ mod tests {
                 queue: tokio::sync::Mutex::new(()),
                 published: tokio::sync::Mutex::new(Vec::new()),
                 models: tokio::sync::Mutex::new(Vec::new()),
+                context_window: std::sync::atomic::AtomicU64::new(0),
             }),
             cancelling: false,
             stop_failure: None,
@@ -2370,6 +2489,7 @@ mod tests {
             cancel_task: None,
             turn: None,
             assistant_stop_reason: None,
+            turn_usage: None,
             mapping: WireMappingState::default(),
             observed_children: std::collections::HashSet::new(),
             steering: Arc::default(),
@@ -2443,6 +2563,7 @@ mod tests {
             protocol_version: DAEMON_PROTOCOL_VERSION,
             server_capabilities: Vec::new(),
             next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
         });
         let worker = tokio::spawn(async move {
             let mut replacements = Vec::new();
@@ -2591,6 +2712,7 @@ mod tests {
             protocol_version: DAEMON_PROTOCOL_VERSION,
             server_capabilities: Vec::new(),
             next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
         });
         let worker = tokio::spawn(async move {
             let mut steers = Vec::new();
@@ -2744,6 +2866,7 @@ mod tests {
             protocol_version: DAEMON_PROTOCOL_VERSION,
             server_capabilities: Vec::new(),
             next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
         });
         // The admission owns the turn slot (prompt_turn treats a missing or
         // mismatched slot as cancelled and never reaches the link).
@@ -2806,6 +2929,7 @@ mod tests {
             protocol_version: DAEMON_PROTOCOL_VERSION,
             server_capabilities: vec!["background_cell_abort".to_string()],
             next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
         });
         let abort = tokio::spawn({
             let link = Arc::clone(&link);
@@ -2866,6 +2990,7 @@ mod tests {
             protocol_version: DAEMON_PROTOCOL_VERSION,
             server_capabilities: Vec::new(),
             next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
         });
         run_background_cell_abort("daemon-1".to_string(), &link).await;
         assert!(
@@ -2901,5 +3026,197 @@ mod tests {
             panic!("the cancel starts after the steer settles");
         };
         assert_eq!(stop.admission_id.as_deref(), Some("prompt-admission:1"));
+    }
+
+    #[tokio::test]
+    async fn fetch_semantic_edges_meta_wraps_edges_and_degrades_on_empty_or_error() {
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::clone(&pending),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+        let task = tokio::spawn({
+            let link = Arc::clone(&link);
+            async move {
+                let non_empty = fetch_semantic_edges_meta(&link, "daemon-1").await;
+                let empty = fetch_semantic_edges_meta(&link, "daemon-1").await;
+                let errored = fetch_semantic_edges_meta(&link, "daemon-1").await;
+                (non_empty, empty, errored)
+            }
+        });
+        let replies = [
+            DaemonResponse {
+                id: None,
+                command: "get_semantic_edges".to_string(),
+                success: true,
+                data: Some(json!({
+                    "edges": [{
+                        "source_request_id": "req-1",
+                        "target_request_id": "req-2",
+                        "type": "continuation",
+                    }]
+                })),
+                error: None,
+                error_info: None,
+            },
+            DaemonResponse {
+                id: None,
+                command: "get_semantic_edges".to_string(),
+                success: true,
+                data: Some(json!({ "edges": [] })),
+                error: None,
+                error_info: None,
+            },
+            DaemonResponse {
+                id: None,
+                command: "get_semantic_edges".to_string(),
+                success: false,
+                data: None,
+                error: Some("unsupported".to_string()),
+                error_info: None,
+            },
+        ];
+        for mut response in replies {
+            let sent = commands
+                .recv()
+                .await
+                .expect("get_semantic_edges command sent");
+            let envelope: DaemonCommandEnvelope = serde_json::from_str(&sent).unwrap();
+            assert!(
+                matches!(envelope.command, DaemonCommand::GetSemanticEdges { .. }),
+                "expected GetSemanticEdges: {sent}"
+            );
+            response.id = Some(envelope.id.clone());
+            let reply = pending.lock().unwrap().remove(&envelope.id).unwrap();
+            reply.send(response).unwrap();
+        }
+        let (non_empty, empty, errored) = task.await.unwrap();
+        assert_eq!(
+            non_empty,
+            Some(json!({
+                "ai.prime.acp/semantic-edges-v1": {
+                    "edges": [{
+                        "source_request_id": "req-1",
+                        "target_request_id": "req-2",
+                        "type": "continuation",
+                    }]
+                }
+            }))
+        );
+        assert_eq!(empty, None);
+        assert_eq!(errored, None);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_semantic_edges_fetch_reports_cancelled_stop_reason() {
+        let (sink, _drain) = mpsc::unbounded_channel();
+        let mut hosted = hosted_session();
+        hosted.producer = UpdateProducer::new("acp-1", sink);
+        hosted.turn = Some(ActiveTurn {
+            admission_id: "prompt-admission:1".to_string(),
+            cancelled: false,
+        });
+        let state = Arc::new(Mutex::new(state(Some(hosted))));
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::clone(&pending),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+
+        let task = tokio::spawn({
+            let link = Arc::clone(&link);
+            let state = Arc::clone(&state);
+            async move {
+                prompt_turn(
+                    json!(42),
+                    json!({
+                        "sessionId": "acp-1",
+                        "prompt": [{ "type": "text", "text": "hello" }],
+                    }),
+                    "prompt-admission:1",
+                    &link,
+                    &state,
+                )
+                .await
+            }
+        });
+
+        let autonomous_status =
+            serde_json::to_value(pa_core::autonomous::disabled_autonomous_status()).unwrap();
+        let mut cancelled_during_edges = false;
+        while let Some(sent) = commands.recv().await {
+            let envelope: DaemonCommandEnvelope = serde_json::from_str(&sent).unwrap();
+            let reply = pending.lock().unwrap().remove(&envelope.id).unwrap();
+            let response = match envelope.command {
+                DaemonCommand::PromptAndWait { .. } => DaemonResponse {
+                    id: Some(envelope.id),
+                    command: "prompt_and_wait".to_string(),
+                    success: true,
+                    data: None,
+                    error: None,
+                    error_info: None,
+                },
+                DaemonCommand::WaitForHeadlessCompletion { .. } => DaemonResponse {
+                    id: Some(envelope.id),
+                    command: "wait_for_headless_completion".to_string(),
+                    success: true,
+                    data: Some(autonomous_status.clone()),
+                    error: None,
+                    error_info: None,
+                },
+                DaemonCommand::GetRlmChildren { .. } => DaemonResponse {
+                    id: Some(envelope.id),
+                    command: "get_rlm_children".to_string(),
+                    success: true,
+                    data: Some(json!({ "children": [] })),
+                    error: None,
+                    error_info: None,
+                },
+                DaemonCommand::GetSemanticEdges { .. } => {
+                    // Simulate a `session/cancel` arriving while `get_semantic_edges` is pending.
+                    let order = cancel_order(&json!({ "sessionId": "acp-1" }), &state).await;
+                    assert!(
+                        matches!(order, CancelOrder::Armed(_)),
+                        "cancel must arm while semantic-edges fetch is pending"
+                    );
+                    cancelled_during_edges = true;
+                    let response = DaemonResponse {
+                        id: Some(envelope.id),
+                        command: "get_semantic_edges".to_string(),
+                        success: true,
+                        data: Some(json!({ "edges": [] })),
+                        error: None,
+                        error_info: None,
+                    };
+                    reply.send(response).unwrap();
+                    break;
+                }
+                other => panic!("unexpected daemon command: {other:?}"),
+            };
+            reply.send(response).unwrap();
+        }
+        assert!(cancelled_during_edges);
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("prompt_turn settles")
+            .unwrap();
+        assert_eq!(frame["id"], json!(42));
+        assert_eq!(frame["result"]["stopReason"], json!("cancelled"));
     }
 }

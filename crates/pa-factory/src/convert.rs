@@ -7,7 +7,7 @@
 //! references and Python modules imported from the session's directory,
 //! which a shareable directory cannot carry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
@@ -104,6 +104,12 @@ pub fn convert_spec(spec: &Value, meta: &MachineMeta) -> Result<Vec<DirFile>, Ve
             content: machine_toml(meta, &run, &order),
         },
     );
+    if let Err(diagnostics) = crate::load::load_machine_files(&files) {
+        return Err(diagnostics
+            .into_iter()
+            .map(|diagnostic| diagnostic.to_string())
+            .collect());
+    }
     Ok(files)
 }
 
@@ -115,13 +121,14 @@ fn attach_transitions(transitions: &[Value], order: &mut [StateOut], problems: &
         .enumerate()
         .map(|(i, state)| (state.id.clone(), i))
         .collect();
+    let mut plain_targets: BTreeSet<String> = BTreeSet::new();
     for transition in transitions {
         let to = transition
             .get("to")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        if let Some(when) = transition.get("when") {
+        if let Some(when) = transition.get("when").filter(|when| !when.is_null()) {
             let from = transition
                 .get("from")
                 .map(Value::to_string)
@@ -143,7 +150,10 @@ fn attach_transitions(transitions: &[Value], order: &mut [StateOut], problems: &
         }
         match transition.get("from") {
             Some(Value::String(from)) => match index.get(from) {
-                Some(&at) => order[at].next.push(to),
+                Some(&at) => {
+                    plain_targets.insert(to.clone());
+                    order[at].next.push(to);
+                }
                 None => problems.push(format!("a transition starts at unknown state {from:?}")),
             },
             Some(Value::Array(members)) => {
@@ -152,17 +162,36 @@ fn attach_transitions(transitions: &[Value], order: &mut [StateOut], problems: &
                     .filter_map(Value::as_str)
                     .map(str::to_string)
                     .collect();
+                if members.len() < 2 {
+                    problems.push(format!(
+                        "a join ending at state {to:?} needs at least two members"
+                    ));
+                    continue;
+                }
                 for member in &members {
                     if let Some(&at) = index.get(member) {
                         order[at].next.push(to.clone());
                     }
                 }
                 match index.get(&to) {
+                    Some(&at) if !order[at].join.is_empty() => {
+                        problems.push(format!(
+                            "more than one join ends at state {to:?}, which machine.toml cannot express"
+                        ));
+                    }
                     Some(&at) => order[at].join = members,
                     None => problems.push(format!("a join ends at unknown state {to:?}")),
                 }
             }
             _ => problems.push(format!("the transition to {to} has no from")),
+        }
+    }
+    for state in order.iter() {
+        if !state.join.is_empty() && plain_targets.contains(&state.id) {
+            problems.push(format!(
+                "state {:?} is reached by both a join and a plain transition, which machine.toml cannot express",
+                state.id
+            ));
         }
     }
 }
