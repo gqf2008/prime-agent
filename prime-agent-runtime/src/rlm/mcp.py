@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import inspect
 import io
 import os
 import re
@@ -315,6 +316,9 @@ class _Generation:
         self.session_expired = False
         self._tracks_http_responses = False
         self._call_lock = asyncio.Lock()
+        # Whether this session's `call_tool` takes the SDK's `progress_callback`
+        # (a stand-in session in a test may not); probed once, on the first call.
+        self._takes_progress_callback: bool | None = None
         self._stderr: _StderrTail | None = None
         self._stderr_secrets: tuple[str, ...] = ()
         self._stderr_disclosable = True
@@ -573,10 +577,17 @@ class _Generation:
             )
             self._schedule_forward()
 
+        call = self.session.call_tool
+        if self._takes_progress_callback is None:
+            self._takes_progress_callback = (
+                "progress_callback" in inspect.signature(call).parameters
+            )
         async with self._call_lock:
             async with asyncio.timeout(self.call_timeout):
-                result = await self.session.call_tool(
-                    tool, arguments, progress_callback=progress
+                result = (
+                    await call(tool, arguments, progress_callback=progress)
+                    if self._takes_progress_callback
+                    else await call(tool, arguments)
                 )
         return _parse_result(result)
 

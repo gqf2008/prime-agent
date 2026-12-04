@@ -54,7 +54,7 @@ use pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE;
 pub use pa_types::inbox_notice::{
     AGENT_MESSAGE_CUSTOM_TYPE, ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE,
     ASYNC_BASH_COMPLETION_CUSTOM_TYPE, FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE,
-    HEARTBEAT_PROMPT_CUSTOM_TYPE, RLM_CHILD_FAILURE_CUSTOM_TYPE,
+    HEARTBEAT_PROMPT_CUSTOM_TYPE, MCP_NOTIFICATION_CUSTOM_TYPE, RLM_CHILD_FAILURE_CUSTOM_TYPE,
     RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE,
 };
 use serde_json::Value;
@@ -225,6 +225,12 @@ pub fn custom_message_entries(message: &Value) -> Vec<ChatEntry> {
         | MODEL_RESOLUTION_WARNING_CUSTOM_TYPE => vec![ChatEntry::Status {
             text: content,
             kind: crate::chat::StatusKind::Warning,
+        }],
+        // An MCP server notification (a resource changed, a tool list moved, a
+        // log line): one informational line carrying the frame's own text.
+        MCP_NOTIFICATION_CUSTOM_TYPE => vec![ChatEntry::Status {
+            text: content,
+            kind: StatusKind::Info,
         }],
         REFINEMENT_OUTCOME_CUSTOM_TYPE => refinement::refinement_outcome_entries(message, details),
         // Received mail and inbox notices stay out of the terminal transcript: they still
