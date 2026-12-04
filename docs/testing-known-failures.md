@@ -189,3 +189,51 @@ A killed target leaves `prime-agent.exe` orphans under `target\debug` that hold 
 $env:PYTHONPATH = "src"
 ~\.prime\agent\kernel-venv\Scripts\python.exe -m unittest discover -s test -p test_mcp.py
 ```
+
+## Re-baseline 2026-12-05: after merging upstream `5efc589ff`
+
+Same method (scratch worktree of `origin/main`, sorted failure names per crate), on
+`wip/block-images-strip` with the third upstream merge (`bc934baf0`):
+
+| Crate | Branch | `origin/main` | Verdict |
+| --- | --- | --- | --- |
+| `pa-types`, `pa-telemetry`, `pa-agent`, `pa-ai`, `pa-models`, `pa-factory` | 533 passed, 1 failed | the same one | platform: `platform::windows_pipe::tests::second_bind_on_a_live_pipe_name_fails` expects another first-instance error and gets "拒绝访问。 (os error 5)" on this Windows 10 |
+| `pa-tui` (lib) | 1681 passed, 8 failed | 1681 passed, 8 failed | the same 8 names |
+| `pa-core` (lib) | 1350 passed, 45 failed | 1331 passed, 46 failed | the same 45 plus the CRLF test on `main` |
+| `pa-daemon` (lib) | 1235 passed, 38 failed | 1209 passed, 38 failed | the same 38 names (upstream's HOME isolation in #4393 took the list down from 43) |
+| `pa-cli` (lib) | 294 passed | — | — |
+| `pa-cli` e2e (55 targets) | the targets below | the same names | platform |
+| `pa-perf` | 1 failed | the same test | platform |
+
+The `pa-cli` e2e targets that run tests on Windows and still fail do so with the same test
+names on `main`: `eval_composition_e2e`, `package_resources_e2e`, `packaged_layout_e2e`,
+`print_inline_subagents_e2e`, `print_runtime_e2e`, `release_workflow`, `rpc_mode_e2e`;
+`acp_mode_e2e` and `windows_runtime_triage_e2e` hang on both. The new `a2a_mode_e2e` (13
+tests) is green here. Once the branch's own blockImages strip was dropped for upstream's
+single rule (#4332), `print_runtime_e2e` fails fast on the branch too, as it does on `main`.
+
+The runtime suite on the merged tree: `test_mcp` 100 tests with the two documented
+`os.kill` errors, `test_harness` its three, `test_factory` one error where `main` has two
+(`test_the_real_kernel_arms_persisted_runs_at_boot`), `test_edit_guard` green.
+
+Two upstream tests are the reason for code on this branch rather than a resolution: an
+inbox class must read back as a dedicated TUI row
+(`tool_card::ipython_details::tests::every_inbox_class_reads_back_as_a_dedicated_row`), and
+a stand-in session's `call_tool` may not take `progress_callback`
+(`test_fallback_session_expired_detection_and_stdio_isolation`). Both go red if the `mcp-notice`
+row or the signature probe is removed.
+
+### Clippy on this machine
+
+The local toolchain's clippy (rustc 1.98.1) has `clippy::assert_is_empty`, which upstream's
+CI toolchain does not. With `-D warnings` it reports 174 sites, every one on a line authored
+by an upstream commit and byte-identical to `origin/main` (checked with `git blame` against
+`git rev-list origin/main`); none is on this branch's lines. Compare clippy output by file
+against `origin/main` instead of expecting a clean exit.
+
+### One more leak
+
+`auth::resolve_config_value::tests::command_resolution_and_cache` (in the `pa-core` list)
+leaves a 6-byte file named `EⓅUserTemppa-resolve-retry-<pid>` in `crates/pa-core` on each
+run. Never `git add -A` over `crates/`: a merge commit picked four of them up once; they are
+excluded through `.git/info/exclude` on this machine only.
