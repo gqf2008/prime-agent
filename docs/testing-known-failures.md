@@ -237,5 +237,7 @@ against `origin/main` instead of expecting a clean exit.
 leaves a 6-byte file in `crates/pa-core` on each run, named after the temp path
 `E:\UserTemp\pa-resolve-retry-<pid>` with the separators dropped and the colon turned
 into U+F03A (git shows it as `E\357\200\272UserTemppa-resolve-retry-<pid>`), so a plain
-pathspec with a colon does not address it: read the path with `git ls-files -z`. Never `git add -A` over `crates/`: a merge commit picked four of them up once; they are
+pathspec with a colon does not address it: read the path with `git ls-files -z`.
+
+Never `git add -A` over `crates/`: a merge commit picked four of them up once; they are
 excluded through `.git/info/exclude` on this machine only.
