@@ -206,6 +206,9 @@ const INTERNAL_HOST_REQUESTS: &[&str] = &[
     // The kernel reports one MCP usage kind (a `resources/read`) for the
     // per-session counters; the model never issues this request.
     "mcp.usage",
+    // The bash module queries the host's live active subagent count for
+    // dynamic await window scaling; the model never calls it.
+    "rlm.active_subagent_count",
 ];
 
 /// Map one registered host-request type to the prompt token that documents
@@ -703,5 +706,52 @@ fn usage_layer_has_no_await_before_turn_end_rule() {
     assert!(
         !USAGE_LAYER.contains("await commands before ending the turn"),
         "every session kind has completion notifications: the await-before-turn-end rule is stale"
+    );
+}
+
+#[test]
+fn system_prompt_aligns_dynamic_bash_wait_and_avoids_hallucination_bracket_tags() {
+    let skills = sorted_bundled_skills();
+    let settings = default_settings();
+    let resources = LoadedResources::default();
+    let options = session_options(&settings, &resources, &skills);
+    let prompt = pa_core::prompts::build_system_prompt(&options);
+    assert!(
+        prompt.contains(
+            "tightening the wait window when multiple background jobs or subagents are active"
+        ),
+        "system prompt must describe the dynamic bash wait window without hardcoding band numbers"
+    );
+    let override_settings = pa_core::settings::Settings {
+        bash_await_timeout_ms: Some(5_000),
+        ..Default::default()
+    };
+    let override_manager = pa_core::settings::SettingsManager::in_memory(&override_settings);
+    let override_options = session_options(&override_manager, &resources, &skills);
+    let override_prompt = pa_core::prompts::build_system_prompt(&override_options);
+    assert!(
+        override_prompt
+            .contains("`await bash(cmd)` waits up to 5 seconds for the command to finish."),
+        "system prompt must state the configured bashAwaitTimeoutMs override: {override_prompt}"
+    );
+    assert!(
+        !prompt.contains("waits at most 1 second"),
+        "stale 1-second bash wait wording must be removed"
+    );
+    assert!(
+        !prompt.contains("[bash-done]"),
+        "bracket-tag [bash-done] wording invites model self-continuation"
+    );
+    assert!(
+        !prompt.contains("[cell-done]"),
+        "bracket-tag [cell-done] wording invites model self-continuation"
+    );
+    assert!(
+        !prompt.contains("[<kind>"),
+        "fake-user bracket header template must be removed from core layer"
+    );
+    assert!(
+        prompt.contains("<harness_notice"),
+        "core layer must describe closed <harness_notice> tags"
     );
 }
