@@ -241,3 +241,10 @@ pathspec with a colon does not address it: read the path with `git ls-files -z`.
 
 Never `git add -A` over `crates/`: a merge commit picked four of them up once; they are
 excluded through `.git/info/exclude` on this machine only.
+
+### Flaky in a full parallel run: `kill_cancels_the_sessions_scheduled_jobs`
+
+`pa-daemon`'s `worker::tests::kill_broadcast_tests::kill_cancels_the_sessions_scheduled_jobs`
+flips between `main` and this branch across days (on 2026-12-08 it failed on `main` and passed
+here; on 2026-12-10 the reverse), and passes 3/3 when run alone. Treat a lone appearance of
+this name as timing noise, not a regression, and rerun it in isolation before investigating.
