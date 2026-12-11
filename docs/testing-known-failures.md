@@ -248,3 +248,12 @@ excluded through `.git/info/exclude` on this machine only.
 flips between `main` and this branch across days (on 2026-12-08 it failed on `main` and passed
 here; on 2026-12-10 the reverse), and passes 3/3 when run alone. Treat a lone appearance of
 this name as timing noise, not a regression, and rerun it in isolation before investigating.
+
+### `wait_for_headless_completion_holds_for_an_auto_backgrounded_cell` on this machine
+
+Added by #4522 (2026-12-09). It fails identically on `main` and on this branch here: the
+cell's kernel start is refused with "refusing to bootstrap the account's kernel venv … from
+a cargo-launched build", because this machine already runs its sessions out of the account
+venv (`C:\Users\gxh\.prime\agent\kernel-venv`). To run it deliberately, point the test at a
+scratch venv (`PRIME_AGENT_KERNEL_VENV`) or set `PRIME_AGENT_REFUSE_ACCOUNT_KERNEL_VENV=0`;
+do not treat its failure as a regression.
