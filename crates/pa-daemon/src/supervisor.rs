@@ -416,23 +416,32 @@ impl Supervisor {
                 }
             });
         }
+        let raw_endpoint = self.options.socket_path.display().to_string();
         let effective =
             pa_types::platform::transport::effective_endpoint_name(&self.options.socket_path)
                 .unwrap_or_else(|error| format!("<unresolved: {error}>"));
-        eprintln!(
-            "pa-daemon: binding supervisor socket raw={:?} effective={:?}",
-            self.options.socket_path.display().to_string(),
-            effective
+        // Both channels get the line: stderr for a foreground run, and the
+        // rotating log because a detached supervisor (the TUI's default
+        // spawn) discards stderr — the incident path this line exists for.
+        let binding = format!(
+            "pa-daemon: binding supervisor socket raw={raw_endpoint:?} effective={effective:?}"
         );
+        eprintln!("{binding}");
+        self.log.append(&binding);
         socket::prepare_socket_path(&self.options.socket_path).await?;
-        let listener = bind_transport(&self.options.socket_path)
+        let listener = match bind_transport(&self.options.socket_path)
             .await
-            .with_context(|| {
-                format!(
-                    "bind supervisor socket {}",
-                    self.options.socket_path.display()
-                )
-            })?;
+            .with_context(|| format!("bind supervisor socket {raw_endpoint}"))
+        {
+            Ok(listener) => listener,
+            Err(error) => {
+                self.log.append(&format!(
+                    "pa-daemon: binding supervisor socket raw={raw_endpoint:?} \
+                     effective={effective:?} failed: {error:#}"
+                ));
+                return Err(error);
+            }
+        };
         socket::bind_capture_gap().await;
         // Capture the bound file's identity before anything can replace
         // it (TS daemon-supervisor.ts:879, between `listen` and

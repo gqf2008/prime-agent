@@ -509,13 +509,21 @@ fn pipe_name(path: &Path) -> Result<String> {
     // client dialing the configured name can reach. Refuse instead, naming
     // the canonical form.
     //
-    // Deliberate tradeoff: ANY Windows socket value containing a `\pipe\`
-    // component is read as a misspelled pipe name, including a real path
-    // such as `C:\data\pipe\agent.sock`. Such a path as a socket endpoint is
-    // essentially always a configuration error on Windows, and hashing it
+    // Deliberate tradeoff: any pipe-like spelling OUTSIDE the local pipe
+    // namespace — a single leading backslash, quotes, forward slashes
+    // (`//./pipe/x`, `//?/pipe/x`), or any `\pipe\` component (including a
+    // real path such as `C:\data\pipe\agent.sock`) — is read as a misspelled
+    // pipe name. The remote UNC form `\\server\pipe\` is a pipe path and
+    // still passes through above. A socket endpoint through such a spelling
+    // is essentially always a configuration error on Windows, and hashing it
     // fails silently at connect time (the 2026-12-14 pilot), so the strict
-    // reading wins over supporting that spelling.
-    if lower.starts_with(r"\.\") || lower.contains(r"\pipe\") {
+    // reading wins over supporting it.
+    if lower.starts_with(r"\.\")
+        || lower.contains(r"\pipe\")
+        || lower.starts_with("//.")
+        || lower.starts_with("//?")
+        || lower.contains("/pipe/")
+    {
         return Err(anyhow::anyhow!(
             "socket path {raw:?} looks like a named pipe but is not a canonical \\\\.\\pipe\\<name>; \
              write it with two leading backslashes and no quotes, e.g. \\\\.\\pipe\\prime-agent-daemon"
@@ -563,8 +571,10 @@ fn fnv1a64(bytes: &str) -> u64 {
 
 /// The endpoint name bind and connect actually use for `path`: the named-pipe
 /// name on Windows (a hashed `prime-agent-explicit-*` name for non-pipe
-/// paths), the path itself on Unix. Hosts log it next to the raw value so a
-/// spelling that no client can dial is visible at startup.
+/// paths), the path itself on Unix (a path too long for the socket address
+/// limit is re-anchored to its `/proc/self/fd/<dir>/<name>` form at bind
+/// time, which this name does not show). Hosts log it next to the raw value
+/// so a spelling that no client can dial is visible at startup.
 ///
 /// # Errors
 ///
@@ -957,11 +967,18 @@ mod pipe_name_tests {
             r"\.\pipe\prime-agent-daemon",
             r"'\.\pipe\prime-agent-daemon'",
             r"relative\pipe\daemon",
+            "//./pipe/prime-agent-daemon",
+            "//?/pipe/prime-agent-daemon",
         ] {
             let error = pipe_name(Path::new(raw)).expect_err("refused");
             let text = error.to_string();
             assert!(text.contains("canonical"), "{raw}: {text}");
             assert!(text.contains("two leading backslashes"), "{raw}: {text}");
+            // The full canonical example, so the wording cannot drift.
+            assert!(
+                text.contains(r"e.g. \\.\pipe\prime-agent-daemon"),
+                "{raw}: {text}"
+            );
         }
     }
 
