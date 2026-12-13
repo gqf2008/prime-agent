@@ -46,6 +46,34 @@ from .mcp_base import (
     _resolve_streamable_http,
 )
 
+from mcp.client.subscriptions import (
+    ListenNotSupportedError,
+    PromptsListChanged,
+    ResourcesListChanged,
+    ResourceUpdated,
+    SubscriptionLost,
+    ToolsListChanged,
+    listen as _sdk_listen,
+)
+from mcp.shared.exceptions import MCPDeprecationWarning, MCPError
+from mcp.types import UNSUPPORTED_PROTOCOL_VERSION, UnsupportedProtocolVersionErrorData
+from mcp.types.version import (
+    HANDSHAKE_PROTOCOL_VERSIONS,
+    LATEST_MODERN_VERSION,
+    MODERN_PROTOCOL_VERSIONS,
+)
+
+def _modern_only(error: MCPError) -> bool:
+    """True when a `-32022` answer names modern versions only (no handshake)."""
+    try:
+        data = UnsupportedProtocolVersionErrorData.model_validate(error.error.data)
+    except Exception:  # noqa: BLE001 - a malformed payload is not evidence
+        return False
+    return bool(data.supported) and not any(
+        version in HANDSHAKE_PROTOCOL_VERSIONS for version in data.supported
+    )
+
+
 __all__ = [
     "McpCredentialsUnavailable",
     "McpDiscoveryError",
@@ -108,6 +136,19 @@ _ELICITATION_TIMEOUT = 300.0
 _MAX_RESOURCE_ITEMS = 512
 # Subscription bookkeeping: one URI list per server, capped like the rest.
 _MAX_SUBSCRIPTIONS = 32
+# Era negotiation and the 2026-07-28 listen stream: the ack bounds session
+# startup, and a dropped stream re-opens a bounded number of times.
+_LISTEN_START_TIMEOUT = 5.0
+_LISTEN_REOPEN_BACKOFF = 0.25
+_MAX_LISTEN_REOPENS = 3
+_CHANGE_NOTIFICATION_METHODS = frozenset(
+    {
+        "notifications/tools/list_changed",
+        "notifications/prompts/list_changed",
+        "notifications/resources/list_changed",
+        "notifications/resources/updated",
+    }
+)
 # A resource update's injected content: the harness reads the changed resource
 # and hands the model its text, bounded so one push cannot flood the context.
 _MAX_INJECTED_CHARS = 3000
@@ -324,6 +365,16 @@ class _Generation:
         self._diagnostic_private_values: tuple[str, ...] = ()
         self._close_requested = asyncio.Event()
         self._lifecycle: asyncio.Task[None] | None = None
+        # Era: negotiated at open. A 2026-07-28 session owns resource-change
+        # notifications through one `subscriptions/listen` stream; the classic
+        # handshake keeps the per-URI wire calls and `_on_message` dispatch.
+        self.protocol_version: str | None = None
+        self.modern = False
+        self._listen_task: asyncio.Task[None] | None = None
+        self._listen_lock = asyncio.Lock()
+        self._listen_ack: asyncio.Future[frozenset[str]] | None = None
+        self._listen_active = False
+        self._listen_honored: frozenset[str] | None = None
 
     @property
     def startup_timeout(self) -> float:
@@ -357,21 +408,9 @@ class _Generation:
             try:
                 async with asyncio.timeout(self.startup_timeout):
                     read, write = await self._open_transport()
-                    from mcp import ClientSession
-
-                    self.session = await self.stack.enter_async_context(
-                        ClientSession(
-                            read,
-                            write,
-                            read_timeout_seconds=self.call_timeout,
-                            message_handler=self._on_message,
-                            logging_callback=self._on_logging,
-                            sampling_callback=self._on_sampling,
-                            elicitation_callback=self._on_elicitation,
-                        )
-                    )
+                    self.session = await self._enter_session(read, write)
                     try:
-                        await self.session.initialize()
+                        await self._negotiate_protocol()
                         await self.discover()
                     except Exception as exc:
                         if self._stderr is None or _is_exception_group(exc):
@@ -389,11 +428,17 @@ class _Generation:
                     ready.set_exception(self._startup_error(startup_failure))
                 return
 
+            if self.modern:
+                # Bounded and never fatal: the session stays usable when the
+                # server rejects the stream (tracked subscriptions then report
+                # lost through `_resubscribe`).
+                await self._start_listen()
             ready.set_result(None)
             await self._close_requested.wait()
         finally:
             try:
                 try:
+                    await self._stop_listen()
                     async with asyncio.timeout(_SHUTDOWN_TIMEOUT):
                         await self.stack.aclose()
                 except TimeoutError:
@@ -402,6 +447,72 @@ class _Generation:
                 if self._stderr is not None:
                     self._stderr.close()
                 self.closed = True
+
+    async def _enter_session(self, read: Any, write: Any) -> Any:
+        from mcp import ClientSession
+
+        return await self.stack.enter_async_context(
+            ClientSession(
+                read,
+                write,
+                read_timeout_seconds=self.call_timeout,
+                message_handler=self._on_message,
+                logging_callback=self._on_logging,
+                sampling_callback=self._on_sampling,
+                elicitation_callback=self._on_elicitation,
+            )
+        )
+
+    async def _negotiate_protocol(self) -> None:
+        """Pick the protocol era: `server/discover` first, handshake fallback.
+
+        The era is fixed by the first request on a connection (a modern
+        server serves `server/discover`; everything else is the classic
+        handshake), so a modern-only server never sees an `initialize`. The
+        fallback policy mirrors the SDK's own `mode='auto'` denylist: only a
+        `-32022` answer naming disjoint modern versions is positive evidence
+        we cannot speak, and that one propagates.
+        """
+        discover = getattr(self.session, "discover", None)
+        if not callable(discover):
+            await self.session.initialize()
+            self.protocol_version = getattr(self.session, "protocol_version", None)
+            self.modern = False
+            return
+        try:
+            await discover()
+        except asyncio.CancelledError:
+            raise
+        except MCPError as error:
+            if error.code == UNSUPPORTED_PROTOCOL_VERSION and _modern_only(error):
+                raise
+            await self._fall_back_to_handshake()
+            return
+        except Exception:
+            await self._fall_back_to_handshake()
+            return
+        self.protocol_version = getattr(self.session, "protocol_version", None)
+        self.modern = self.protocol_version in MODERN_PROTOCOL_VERSIONS
+
+    async def _fall_back_to_handshake(self) -> None:
+        try:
+            await self.session.initialize()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Some legacy servers close the connection on an unknown first
+            # method instead of answering it; one fresh transport (same
+            # command and stderr tail) is enough to speak the handshake.
+            await self._reconnect_for_handshake()
+        self.protocol_version = getattr(self.session, "protocol_version", None)
+        self.modern = False
+
+    async def _reconnect_for_handshake(self) -> None:
+        await self.stack.aclose()
+        self.stack = AsyncExitStack()
+        read, write = await self._open_transport()
+        self.session = await self._enter_session(read, write)
+        await self.session.initialize()
 
     def _startup_error(self, exc: Exception) -> McpStartupError:
         assert self._stderr is not None
@@ -716,6 +827,18 @@ class _Generation:
     def _require_subscribe(self) -> None:
         capabilities = getattr(self.session, "server_capabilities", None)
         resources = getattr(capabilities, "resources", None)
+        if self.modern:
+            # The modern era delivers subscriptions through
+            # `subscriptions/listen`; a server that advertises resources at
+            # all can take the request, and an explicit rejection surfaces as
+            # ListenNotSupportedError instead of a capability guess (the
+            # SDK's own MCPServer reports the legacy `resources.subscribe`
+            # flag as false while serving listen).
+            if resources is None:
+                raise McpRequestError(
+                    f"MCP server '{self.server}' does not advertise resources"
+                )
+            return
         if resources is None or not bool(getattr(resources, "subscribe", False)):
             raise McpRequestError(
                 f"MCP server '{self.server}' does not advertise resource subscriptions"
@@ -723,12 +846,153 @@ class _Generation:
 
     async def subscribe(self, uri: str) -> None:
         self._require_subscribe()
-        async with asyncio.timeout(self.call_timeout):
-            await self.session.subscribe_resource(uri)
+        if self.modern:
+            honored = await self._restart_listen(timeout=self.call_timeout)
+            if uri not in honored:
+                raise McpRequestError(
+                    f"MCP server '{self.server}' did not acknowledge its subscription to {uri}"
+                )
+            return
+        # Classic wire call, kept for handshake-era servers: the SDK marks it
+        # deprecated because 2026-07-28 removed the method, not because it
+        # stopped working below that revision.
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", MCPDeprecationWarning)
+            async with asyncio.timeout(self.call_timeout):
+                await self.session.subscribe_resource(uri)
 
     async def unsubscribe(self, uri: str) -> None:
-        async with asyncio.timeout(self.call_timeout):
-            await self.session.unsubscribe_resource(uri)
+        if self.modern:
+            if self._listen_task is None:
+                return
+            await self._restart_listen(timeout=self.call_timeout)
+            return
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", MCPDeprecationWarning)
+            async with asyncio.timeout(self.call_timeout):
+                await self.session.unsubscribe_resource(uri)
+
+    # -- the 2026-07-28 listen stream --------------------------------------
+
+    async def _start_listen(self) -> None:
+        """Open the change-notification stream; failure is reported, never fatal."""
+        if not self.modern:
+            return
+        try:
+            await self._restart_listen(timeout=_LISTEN_START_TIMEOUT)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - tracked subscriptions report the loss
+            self._listen_honored = None
+
+    async def _restart_listen(self, *, timeout: float) -> frozenset[str]:
+        """(Re)open the listen stream with the current filter and await its ack.
+
+        The filter is fixed when the stream opens, so subscribe/unsubscribe
+        re-open it; the result is the set of URIs the server acknowledged.
+        """
+        if self.closed or self._close_requested.is_set():
+            raise McpRequestError(f"MCP server '{self.server}' is closing")
+        async with self._listen_lock:
+            await self._stop_listen()
+            loop = asyncio.get_running_loop()
+            ack: asyncio.Future[frozenset[str]] = loop.create_future()
+            self._listen_ack = ack
+            self._listen_task = loop.create_task(self._listen_supervisor())
+            try:
+                async with asyncio.timeout(timeout):
+                    return await ack
+            except BaseException:
+                await self._stop_listen()
+                raise
+
+    async def _stop_listen(self) -> None:
+        task, self._listen_task = self._listen_task, None
+        self._listen_active = False
+        self._listen_honored = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _listen_supervisor(self) -> None:
+        """Own one listen stream; re-open a bounded number of times on a drop.
+
+        Events arrive here, not through `_on_message` (the SDK tees them to
+        both; the handler is gated while a stream is active). A drop loses
+        every acknowledged URI: each is reported `subscription_lost` and
+        re-read, per the revision's no-replay rule.
+        """
+        reopens = 0
+        while True:
+            ack = self._listen_ack
+            self._listen_active = True
+            try:
+                async with _sdk_listen(
+                    self.session,
+                    tools_list_changed=True,
+                    prompts_list_changed=True,
+                    resources_list_changed=True,
+                    resource_subscriptions=sorted(self.subscribed),
+                ) as subscription:
+                    honored = frozenset(subscription.honored.resource_subscriptions or ())
+                    self._listen_honored = honored
+                    if ack is not None and not ack.done():
+                        ack.set_result(honored)
+                    async for event in subscription:
+                        self._handle_listen_event(event)
+            except asyncio.CancelledError:
+                raise
+            except ListenNotSupportedError as error:
+                if ack is not None and not ack.done():
+                    ack.set_exception(error)
+                self._listen_honored = None
+                return
+            except SubscriptionLost:
+                pass
+            except Exception as error:  # noqa: BLE001 - an ack failure is the caller's answer
+                if ack is not None and not ack.done():
+                    ack.set_exception(error)
+                    return
+                # A graceful close or a post-ack fault: re-open below.
+            finally:
+                self._listen_active = False
+            self._report_listen_drop()
+            reopens += 1
+            if reopens > _MAX_LISTEN_REOPENS:
+                return
+            self._listen_ack = None
+            await asyncio.sleep(_LISTEN_REOPEN_BACKOFF)
+
+    def _handle_listen_event(self, event: Any) -> None:
+        if isinstance(event, ResourceUpdated):
+            self._schedule_resource_refresh(event.uri)
+            return
+        if isinstance(event, ToolsListChanged):
+            self.notifications.submit(self.server, mcp_notify.TOOLS_CHANGED, "tool list changed")
+            self._refresh_tools_soon()
+        elif isinstance(event, PromptsListChanged):
+            self.notifications.submit(
+                self.server, mcp_notify.PROMPTS_CHANGED, "prompt list changed"
+            )
+        elif isinstance(event, ResourcesListChanged):
+            self.notifications.submit(
+                self.server, mcp_notify.RESOURCES_CHANGED, "resource list changed"
+            )
+        else:
+            return
+        self._schedule_forward()
+
+    def _report_listen_drop(self) -> None:
+        if self.closed:
+            return
+        for uri in sorted(self._listen_honored or ()):
+            self.notifications.submit(self.server, mcp_notify.SUBSCRIPTION_LOST, uri, uri=uri)
+            self._schedule_resource_refresh(uri)
+        self._schedule_forward()
 
     # -- sampling (server → client) ----------------------------------------
 
@@ -818,6 +1082,11 @@ class _Generation:
         """
         method = getattr(message, "method", None)
         params = getattr(message, "params", None)
+        if self.modern and self._listen_active and method in _CHANGE_NOTIFICATION_METHODS:
+            # The listen stream tees these frames to the handler too; the
+            # stream owns change notifications while it is open. The classic
+            # branches below serve the handshake era and the no-stream fallback.
+            return
         if method == "notifications/tools/list_changed":
             self.notifications.submit(self.server, mcp_notify.TOOLS_CHANGED, "tool list changed")
             self._refresh_tools_soon()
@@ -956,6 +1225,7 @@ class _Generation:
         lifecycle = self._lifecycle
         if lifecycle is None:
             if not self.closed:
+                await self._stop_listen()
                 await self.stack.aclose()
                 if self._stderr is not None:
                     self._stderr.close()
@@ -963,7 +1233,7 @@ class _Generation:
             return
         if self.closed:
             return
-        for task in (self._forward_task, self._tools_refresh):
+        for task in (self._forward_task, self._tools_refresh, self._listen_task):
             if task is not None and not task.done():
                 task.cancel()
         self._close_requested.set()
@@ -1059,7 +1329,22 @@ class _Registry:
         A failed re-subscribe is a lost subscription, not a failed open: it is
         recorded on the notification bus so the model learns the URI is stale.
         """
-        for uri in sorted(self._subscriptions.get(generation.server, set())):
+        tracked = self._subscriptions.get(generation.server, set())
+        if generation.modern:
+            # The fresh generation opened its listen stream with this tracked
+            # set as the filter; only unacknowledged URIs are lost. No per-URI
+            # wire calls (each would re-open the stream), and no refetch here —
+            # the stream-drop path owns re-reading.
+            honored = generation._listen_honored  # noqa: SLF001 - same-module bookkeeping
+            lost = set(tracked) if honored is None else set(tracked) - honored
+            for uri in sorted(lost):
+                generation.notifications.submit(
+                    generation.server, mcp_notify.SUBSCRIPTION_LOST, uri, uri=uri
+                )
+            if lost:
+                generation._schedule_forward()  # noqa: SLF001 - same-module bookkeeping
+            return
+        for uri in sorted(tracked):
             try:
                 await generation.subscribe(uri)
             except Exception:  # noqa: BLE001 - one stale URI must not fail the open
@@ -1191,8 +1476,16 @@ class _Registry:
                 raise McpRequestError(
                     f"MCP server '{server}' already has {_MAX_SUBSCRIPTIONS} resource subscriptions"
                 )
-            await generation.subscribe(uri)
+            # The modern stream reads this set as its filter when it (re)opens,
+            # so the URI is tracked before the call and rolls back on refusal.
+            already = uri in tracked
             tracked.add(uri)
+            try:
+                await generation.subscribe(uri)
+            except BaseException:
+                if not already:
+                    tracked.discard(uri)
+                raise
             return {"uri": uri, "subscribed": True}
 
         return await self._tracked(operation)
@@ -1200,8 +1493,15 @@ class _Registry:
     async def unsubscribe(self, server: str, uri: str) -> dict[str, Any]:
         async def operation() -> dict[str, Any]:
             generation = await self._get(server)
-            await generation.unsubscribe(uri)
-            self._subscriptions.get(server, set()).discard(uri)
+            tracked = self._subscriptions.get(server, set())
+            already = uri not in tracked
+            tracked.discard(uri)
+            try:
+                await generation.unsubscribe(uri)
+            except BaseException:
+                if not already:
+                    tracked.add(uri)
+                raise
             return {"uri": uri, "subscribed": False}
 
         return await self._tracked(operation)

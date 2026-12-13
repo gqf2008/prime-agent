@@ -35,6 +35,9 @@ async def main():
         if request.get("id") is None:
             continue
         method = request.get("method")
+        if method == "server/discover":
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32601, "message": "Method not found"}}), flush=True)
+            continue
         if method == "initialize":
             result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": "1"}}
         elif method == "tools/list":
@@ -42,6 +45,71 @@ async def main():
         else:
             params = request["params"]
             result = {"content": [{"type": "text", "text": json.dumps({"args": sys.argv[1:], "cwd": os.getcwd(), "env": os.environ.get("FIXTURE_ENV"), "ambient": os.environ.get("UNRELATED"), "arguments": params.get("arguments", {})})}]}
+        print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+asyncio.run(main())
+"""
+
+_MODERN_STDIO_FIXTURE = """from mcp.server.mcpserver import Context, MCPServer
+
+server = MCPServer("modern-fixture")
+
+
+@server.resource("file:///state")
+def state() -> str:
+    return "state-text"
+
+
+@server.tool()
+async def push(ctx: Context) -> str:
+    await ctx.notify_resource_updated("file:///state")
+    return "pushed"
+
+
+@server.tool()
+async def push_tools(ctx: Context) -> str:
+    await ctx.notify_tools_changed()
+    return "pushed"
+
+
+@server.tool()
+def echo(value: str) -> dict[str, str]:
+    return {"value": value}
+
+
+server.run(transport="stdio")
+"""
+
+_MODERN_HTTP_FIXTURE = """from mcp.server.mcpserver import MCPServer
+from pydantic import Field
+
+server = MCPServer("modern-http-fixture")
+
+
+@server.tool()
+def locate(region: str = Field(json_schema_extra={"x-mcp-header": "region"})) -> dict[str, str]:
+    return {"region": region}
+
+
+server.run(transport="streamable-http", host="127.0.0.1", port=int(__import__("sys").argv[1]))
+"""
+
+_CLOSES_ON_DISCOVER_FIXTURE = r"""import asyncio, json, sys
+async def main():
+    while line := await asyncio.get_running_loop().run_in_executor(None, sys.stdin.readline):
+        request = json.loads(line)
+        if request.get("id") is None:
+            continue
+        method = request.get("method")
+        if method == "server/discover":
+            # A legacy server that drops the connection instead of answering
+            # the unknown first method.
+            sys.exit(1)
+        if method == "initialize":
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "closes", "version": "1"}}
+        elif method == "tools/list":
+            result = {"tools": [{"name": "fixture/raw.tool", "description": "fixture", "inputSchema": {"type": "object"}}]}
+        else:
+            result = {"content": [{"type": "text", "text": "{}"}]}
         print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
 asyncio.run(main())
 """
@@ -2484,6 +2552,352 @@ class McpResourceUpdateInjectionTest(unittest.TestCase):
         content = generation.notifications.snapshot()["notifications"][0]["content"]
         self.assertIn("could not be read", content)
 
+
+
+async def _await_notification(bus, kind, timeout=10.0):
+    """Wait for one bus entry of `kind` (bounded; the stream delivers off-loop)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        entries = bus.snapshot(kind=kind, limit=50)["notifications"]
+        if entries:
+            return entries
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"no {kind!r} notification within {timeout}s")
+
+
+class McpModernEraTest(unittest.TestCase):
+    """Protocol 2026-07-28: era negotiation and the listen stream."""
+
+    def _stdio_generation(self, fixture_text, name="modern"):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fixture = Path(tmp.name) / "server.py"
+        fixture.write_text(fixture_text)
+        return mcp._Generation(
+            name,
+            {"type": "stdio", "command": sys.executable, "args": [str(fixture)], "cwd": tmp.name},
+        )
+
+    def test_a_modern_server_is_negotiated_and_subscribes_through_listen(self):
+        generation = self._stdio_generation(_MODERN_STDIO_FIXTURE)
+
+        async def scenario():
+            await generation.open()
+            try:
+                self.assertTrue(generation.modern)
+                self.assertEqual(generation.protocol_version, "2026-07-28")
+                generation.subscribed.add("file:///state")
+                await generation.subscribe("file:///state")
+                await generation.call("push", {})
+                entries = await _await_notification(
+                    generation.notifications, mcp_notify.RESOURCE_UPDATED
+                )
+                # One stream event, one entry: the message-handler tee is gated.
+                self.assertEqual(len(entries), 1, entries)
+                self.assertIn("state-text", entries[0].get("content") or "")
+            finally:
+                await generation.close()
+
+        run(scenario())
+
+    def test_modern_unsubscribe_reopens_the_filter_without_that_uri(self):
+        generation = self._stdio_generation(_MODERN_STDIO_FIXTURE)
+
+        async def scenario():
+            await generation.open()
+            try:
+                generation.subscribed.add("file:///state")
+                await generation.subscribe("file:///state")
+                self.assertIn("file:///state", generation._listen_honored or set())
+                generation.subscribed.discard("file:///state")
+                await generation.unsubscribe("file:///state")
+                self.assertNotIn("file:///state", generation._listen_honored or set())
+            finally:
+                await generation.close()
+
+        run(scenario())
+
+    def test_a_modern_list_change_is_delivered_once(self):
+        generation = self._stdio_generation(_MODERN_STDIO_FIXTURE)
+
+        async def scenario():
+            await generation.open()
+            try:
+                self.assertTrue(generation.modern)
+                await generation.call("push_tools", {})
+                entries = await _await_notification(
+                    generation.notifications, mcp_notify.TOOLS_CHANGED
+                )
+                self.assertEqual(len(entries), 1, entries)
+            finally:
+                await generation.close()
+
+        run(scenario())
+
+    def test_modern_requests_mirror_param_headers_for_annotated_tools(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fixture = Path(tmp.name) / "http_server.py"
+        fixture.write_text(_MODERN_HTTP_FIXTURE)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        process = subprocess.Popen(
+            [sys.executable, str(fixture), str(port)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                with socket.socket() as probe:
+                    if probe.connect_ex(("127.0.0.1", port)) == 0:
+                        break
+                time.sleep(0.05)
+            else:
+                self.fail("HTTP MCP fixture did not start")
+
+            async def scenario():
+                generation = mcp._Generation(
+                    "svc", {"type": "http", "url": f"http://127.0.0.1:{port}/mcp"}
+                )
+                await generation.open()
+                try:
+                    self.assertTrue(generation.modern)
+                    return await generation.call("locate", {"region": "us-east"})
+                finally:
+                    await generation.close()
+
+            # The server rejects the call (HEADER_MISMATCH) unless the client
+            # mirrored the annotated argument into an Mcp-Param-Region header.
+            self.assertEqual(run(scenario()), {"region": "us-east"})
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+
+    def test_a_handshake_server_falls_back_without_discover(self):
+        generation = self._stdio_generation(_STDIO_FIXTURE, name="legacy")
+
+        async def scenario():
+            await generation.open()
+            try:
+                self.assertFalse(generation.modern)
+                self.assertEqual(generation.protocol_version, "2025-06-18")
+                self.assertIn("fixture/raw.tool", generation.tools)
+            finally:
+                await generation.close()
+
+        run(scenario())
+
+    def test_a_legacy_server_that_closes_on_discover_is_reconnected_once(self):
+        generation = self._stdio_generation(_CLOSES_ON_DISCOVER_FIXTURE, name="closes")
+
+        async def scenario():
+            await generation.open()
+            try:
+                self.assertFalse(generation.modern)
+                self.assertEqual(generation.protocol_version, "2025-06-18")
+                self.assertIn("fixture/raw.tool", generation.tools)
+            finally:
+                await generation.close()
+
+        run(scenario())
+
+
+
+async def _await_condition(condition, timeout=5.0, what="condition"):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if condition():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"{what} not reached within {timeout}s")
+
+
+class _FakeSubscription:
+    """One fake listen stream: optional queued events, then a drop or a block."""
+
+    def __init__(self, honored, events=None, drop=False):
+        self.honored = SimpleNamespace(resource_subscriptions=list(honored))
+        self._events = list(events or [])
+        self._drop = drop
+        self._block = asyncio.Event()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._events:
+            return self._events.pop(0)
+        if self._drop:
+            raise mcp.SubscriptionLost("dropped")
+        await self._block.wait()
+        raise StopAsyncIteration
+
+
+def _fake_listen(calls, plans, events=None):
+    """Plans: one (honored, drop) pair per open; the extra opens block."""
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def fake_listen(
+        session,
+        *,
+        tools_list_changed=False,
+        prompts_list_changed=False,
+        resources_list_changed=False,
+        resource_subscriptions=(),
+        on_event=None,
+    ):
+        calls.append(
+            {
+                "tools": tools_list_changed,
+                "prompts": prompts_list_changed,
+                "resources": resources_list_changed,
+                "uris": list(resource_subscriptions),
+            }
+        )
+        honored, drop = plans.pop(0) if plans else (list(resource_subscriptions), False)
+        yield _FakeSubscription(honored, events, drop=drop)
+
+    return fake_listen
+
+
+class McpModernListenSemanticsTest(unittest.TestCase):
+    """The listen stream's contract, without a real server."""
+
+    def _generation(self, read_text="fresh"):
+        generation = mcp._Generation("svc", {"type": "http", "url": "https://example.test/mcp"})
+        generation.stack = FakeStack()
+        generation.modern = True
+        session = SimpleNamespace(
+            server_capabilities=SimpleNamespace(resources=SimpleNamespace(subscribe=False)),
+            reads=[],
+        )
+
+        async def read_resource(uri):
+            session.reads.append(uri)
+            return SimpleNamespace(
+                contents=[SimpleNamespace(uri=uri, text=read_text, mime_type="text/plain")]
+            )
+
+        session.read_resource = read_resource
+        generation.session = session
+        return generation, session
+
+    def test_subscribe_fails_when_the_ack_does_not_honor_the_uri(self):
+        generation, _ = self._generation()
+        generation.subscribed.add("file:///state")
+        calls = []
+        # The startup stream honors the URI; the re-open the subscribe causes
+        # answers with an empty honored set, so the call must fail.
+        plans = [(["file:///state"], False), ([], False)]
+        with mock.patch.object(mcp, "_sdk_listen", _fake_listen(calls, plans)):
+
+            async def scenario():
+                await generation._start_listen()
+                with self.assertRaises(mcp.McpRequestError):
+                    await generation.subscribe("file:///state")
+                await generation.close()
+
+            run(scenario())
+        self.assertEqual(calls[-1]["uris"], ["file:///state"])
+
+    def test_a_dropped_stream_reports_lost_and_refetches_then_reopens(self):
+        generation, session = self._generation()
+        generation.subscribed.add("file:///state")
+        calls = []
+        plans = [(["file:///state"], True), (["file:///state"], False)]
+        with mock.patch.object(mcp, "_sdk_listen", _fake_listen(calls, plans)):
+
+            async def scenario():
+                await generation._start_listen()
+                try:
+                    await _await_notification(
+                        generation.notifications, mcp_notify.SUBSCRIPTION_LOST
+                    )
+                    await _await_condition(lambda: len(calls) >= 2, what="listen reopen")
+                    await _await_condition(
+                        lambda: "file:///state" in session.reads, what="refetch"
+                    )
+                    entries = generation.notifications.snapshot(
+                        kind=mcp_notify.RESOURCE_UPDATED, limit=10
+                    )["notifications"]
+                    self.assertTrue(
+                        any("fresh" in (entry.get("content") or "") for entry in entries),
+                        entries,
+                    )
+                finally:
+                    await generation.close()
+
+            run(scenario())
+
+    def test_modern_resubscribe_reports_only_unacknowledged_uris(self):
+        registry = mcp._Registry()
+        registry._subscriptions["svc"] = {"file:///a", "file:///b"}
+        generation = mcp._Generation("svc", {"type": "http", "url": "https://example.test/mcp"})
+        generation.modern = True
+        generation._listen_honored = frozenset({"file:///a"})
+
+        async def scenario():
+            await registry._resubscribe(generation)
+            lost = generation.notifications.snapshot(
+                kind=mcp_notify.SUBSCRIPTION_LOST, limit=10
+            )["notifications"]
+            self.assertEqual([entry.get("summary") for entry in lost], ["file:///b"])
+
+        run(scenario())
+
+        lost_generation = mcp._Generation(
+            "svc", {"type": "http", "url": "https://example.test/mcp"}
+        )
+        lost_generation.modern = True
+        lost_generation._listen_honored = None
+
+        async def scenario_all_lost():
+            registry._subscriptions["svc"] = {"file:///a", "file:///b"}
+            await registry._resubscribe(lost_generation)
+            lost = lost_generation.notifications.snapshot(
+                kind=mcp_notify.SUBSCRIPTION_LOST, limit=10
+            )["notifications"]
+            self.assertEqual(
+                sorted(entry.get("summary") for entry in lost),
+                ["file:///a", "file:///b"],
+            )
+
+        run(scenario_all_lost())
+
+    def test_the_change_handler_is_gated_while_the_stream_is_active(self):
+        generation, _ = self._generation()
+        message = SimpleNamespace(
+            method="notifications/resources/updated",
+            params=SimpleNamespace(uri="file:///state"),
+        )
+
+        async def scenario():
+            generation.modern = True
+            generation._listen_active = True
+            await generation._on_message(message)
+            self.assertEqual(
+                generation.notifications.snapshot(kind=mcp_notify.RESOURCE_UPDATED)["notifications"],
+                [],
+            )
+            generation._listen_active = False
+            await generation._on_message(message)
+            await _await_condition(
+                lambda: generation.notifications.snapshot(
+                    kind=mcp_notify.RESOURCE_UPDATED
+                )["notifications"],
+                what="classic fallback entry",
+            )
+
+        run(scenario())
 
 if __name__ == "__main__":
     unittest.main()
