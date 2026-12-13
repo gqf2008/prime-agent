@@ -499,8 +499,27 @@ fn pipe_name(path: &Path) -> Result<String> {
     let raw = path
         .to_str()
         .with_context(|| format!("pipe name is not UTF-8: {}", path.display()))?;
-    if is_pipe_path(&raw.to_ascii_lowercase()) {
+    let lower = raw.to_ascii_lowercase();
+    if is_pipe_path(&lower) {
         return Ok(raw.to_string());
+    }
+    // A value that means to be a pipe but is not in the namespace (a single
+    // leading backslash, or a quoted spelling) must not be silently treated
+    // as a filesystem path: it would be renamed to a hashed endpoint that no
+    // client dialing the configured name can reach. Refuse instead, naming
+    // the canonical form.
+    //
+    // Deliberate tradeoff: ANY Windows socket value containing a `\pipe\`
+    // component is read as a misspelled pipe name, including a real path
+    // such as `C:\data\pipe\agent.sock`. Such a path as a socket endpoint is
+    // essentially always a configuration error on Windows, and hashing it
+    // fails silently at connect time (the 2026-12-14 pilot), so the strict
+    // reading wins over supporting that spelling.
+    if lower.starts_with(r"\.\") || lower.contains(r"\pipe\") {
+        return Err(anyhow::anyhow!(
+            "socket path {raw:?} looks like a named pipe but is not a canonical \\\\.\\pipe\\<name>; \
+             write it with two leading backslashes and no quotes, e.g. \\\\.\\pipe\\prime-agent-daemon"
+        ));
     }
     let absolute = if path.is_relative() {
         std::env::current_dir()
@@ -540,6 +559,29 @@ fn fnv1a64(bytes: &str) -> u64 {
     bytes.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+/// The endpoint name bind and connect actually use for `path`: the named-pipe
+/// name on Windows (a hashed `prime-agent-explicit-*` name for non-pipe
+/// paths), the path itself on Unix. Hosts log it next to the raw value so a
+/// spelling that no client can dial is visible at startup.
+///
+/// # Errors
+///
+/// On Windows, when the path is not UTF-8, a relative path cannot be resolved,
+/// or the value looks like a pipe but is outside the pipe namespace.
+pub fn effective_endpoint_name(path: &Path) -> Result<String> {
+    endpoint_name_impl(path)
+}
+
+#[cfg(windows)]
+fn endpoint_name_impl(path: &Path) -> Result<String> {
+    pipe_name(path)
+}
+
+#[cfg(unix)]
+fn endpoint_name_impl(path: &Path) -> Result<String> {
+    Ok(path.to_string_lossy().to_string())
 }
 
 /// Bind a listening endpoint at `path` (a named pipe on Windows).
@@ -907,6 +949,42 @@ mod pipe_name_tests {
         assert_eq!(pipe_name(upper).unwrap(), r"\\.\PIPE\prime-agent-daemon");
         let remote = Path::new(r"\\fileserver\pipe\prime-agent");
         assert_eq!(pipe_name(remote).unwrap(), r"\\fileserver\pipe\prime-agent");
+    }
+
+    #[test]
+    fn a_pipe_like_path_outside_the_namespace_is_refused() {
+        for raw in [
+            r"\.\pipe\prime-agent-daemon",
+            r"'\.\pipe\prime-agent-daemon'",
+            r"relative\pipe\daemon",
+        ] {
+            let error = pipe_name(Path::new(raw)).expect_err("refused");
+            let text = error.to_string();
+            assert!(text.contains("canonical"), "{raw}: {text}");
+            assert!(text.contains("two leading backslashes"), "{raw}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_filesystem_path_through_a_pipe_component_is_refused_by_policy() {
+        // The documented tradeoff above: a genuine path with a `\pipe\`
+        // component is refused, never hashed.
+        let error = pipe_name(Path::new(r"C:\data\pipe\agent.sock")).expect_err("refused");
+        assert!(error.to_string().contains("canonical"), "{error}");
+    }
+
+    #[test]
+    fn the_effective_name_is_what_the_transport_binds() {
+        let canonical = Path::new(r"\\.\pipe\prime-agent-daemon");
+        assert_eq!(
+            super::effective_endpoint_name(canonical).unwrap(),
+            r"\\.\pipe\prime-agent-daemon"
+        );
+        let derived = super::effective_endpoint_name(Path::new(r"C:\Temp\daemon.sock")).unwrap();
+        assert!(
+            derived.starts_with(r"\\.\pipe\prime-agent-explicit-"),
+            "{derived}"
+        );
     }
 
     #[test]

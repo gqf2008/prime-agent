@@ -1,0 +1,1 @@
+- A daemon socket value that looks like a named pipe but is not a canonical `\.\pipe\<name>` (a single leading backslash, quotes, or any `\pipe\` component) is now refused with an explicit error instead of being silently renamed to a hashed endpoint, and the daemon logs the raw and effective endpoint names at bind.

@@ -416,6 +416,14 @@ impl Supervisor {
                 }
             });
         }
+        let effective =
+            pa_types::platform::transport::effective_endpoint_name(&self.options.socket_path)
+                .unwrap_or_else(|error| format!("<unresolved: {error}>"));
+        eprintln!(
+            "pa-daemon: binding supervisor socket raw={:?} effective={:?}",
+            self.options.socket_path.display().to_string(),
+            effective
+        );
         socket::prepare_socket_path(&self.options.socket_path).await?;
         let listener = bind_transport(&self.options.socket_path)
             .await
