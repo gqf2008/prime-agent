@@ -335,6 +335,7 @@ impl Worker {
             rlm_depth: 0,
             runtime_kind: "top-level".to_string(),
             decision_child: false,
+            subagent_effort: None,
             rlm_child_id: None,
             parent_active_session_id: None,
             parent_session_id: None,
@@ -766,10 +767,9 @@ impl Worker {
                             pa_core::session_engine::inbox::inbox_notice_fields(&notice),
                         ) {
                             let now = pa_core::autonomous::now_millis();
-                            if engine.push_to_live_inbox(&inbox, fields, now).is_some() {
-                                return;
-                            }
+                            let _ = engine.push_to_live_inbox_unbounded(&inbox, fields, now);
                         }
+                        return;
                     }
                     // Revalidated inside the admission's lock section: the
                     // close paths mark the session BEFORE clearing the lanes.
