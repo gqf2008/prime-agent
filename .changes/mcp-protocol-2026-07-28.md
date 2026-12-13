@@ -1,0 +1,1 @@
+- MCP connections now negotiate protocol 2026-07-28 when the server supports it (automatic fallback to the classic handshake), using the modern listen stream for resource subscriptions and mirroring annotated tool arguments into `Mcp-Param-*` headers.

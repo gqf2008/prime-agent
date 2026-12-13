@@ -99,7 +99,10 @@ await mcp.unsubscribe_resource("notion", "notion://page/123")
 
 Subscriptions survive a reload (the kernel re-subscribes on the new session);
 one the server refuses shows up as a `subscription_lost` notification, so a
-stale URI is never silently assumed live.
+stale URI is never silently assumed live. The kernel negotiates the newest
+protocol the server supports — the 2026-07-28 listen stream on a modern
+server, the classic `resources/subscribe` handshake otherwise — and these
+three calls behave identically on either era.
 
 ## Sampling (a server asking for a completion)
 
