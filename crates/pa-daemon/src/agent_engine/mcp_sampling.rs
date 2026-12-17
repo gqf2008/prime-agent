@@ -537,7 +537,14 @@ mod tests {
         assert_eq!(reply.text, "sampled reply");
         assert_eq!(reply.model, "mock-1");
         assert_eq!(registration.call_count(), 1, "exactly one model call");
-        assert!(reply.usage.input > 0, "the completion is billed: {reply:?}");
+        // Billed = prompt tokens on any bucket plus the output: the faux
+        // provider writes an uncached prompt to the cache (`input` stays 0),
+        // while a plain provider reports it as input.
+        assert!(
+            reply.usage.input + reply.usage.cache_read + reply.usage.cache_write > 0
+                && reply.usage.output > 0,
+            "the completion is billed: {reply:?}"
+        );
         let rows = rows.lock().unwrap().clone();
         assert_eq!(rows.len(), 1, "one served row: {rows:?}");
         assert!(
