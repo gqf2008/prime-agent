@@ -71,7 +71,8 @@ rendered = await mcp.get_prompt("notion", "summarize", {"text": "..."})
 A connected server can push notifications on the same session. They land in
 this session's inbox as the `mcp-notice` class: significant ones announce a
 batched arrival that wakes you, informational ones wait silently for a read
-(`rlm.inbox.read(inbox_class="mcp-notice")`). The per-server buffer stays
+(`rlm.inbox.read(inbox_class="mcp-notice")`; each message's `key` is the pushing
+server and `meta["entries"]` holds the frame's entries). The per-server buffer stays
 pullable too:
 
 ```python
